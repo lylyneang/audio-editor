@@ -252,3 +252,18 @@ still empty (AdsConfig.PRIVACY_POLICY_URL).
 594 keys x 10 = 5940 strings, 0 missing T() literals.
 JVM tests 202/202. Not run on Vivo Y21; test ads + billing
 need phone / Play Console product to verify end to end.
+
+## v1.13 code14 — 2026-12-17 (real AdMob IDs)
+AudioEditor-v1.13-code14-20261217.apk, 5,702,686 bytes,
+sha256 3549f0d1bf8cf54482ed38db3913a967c7b47a58be4ead61c92394fdd9f1655c,
+com.lyly.audioeditor v1.13 code14 minSdk24 target34, same signing
+key as v1.12 (install over v1.12 OK; uninstall v1.11 first).
+Lyly REAL AdMob IDs in AdsConfig + manifest: app
+ca-app-pub-4152645272793712~6059970174, banner .../9113654718,
+interstitial .../6487491379, rewarded .../6842568802 (verified
+strings in classes2.dex + manifest, no Google test IDs left).
+Privacy policy URL https://lylyneang.github.io/audio-editor-privacy/
+GitHub Actions run 49891231182 success; JVM tests step in CI
+202/202 PASS (real-ids check updated). WARNING: never tap own
+ads (invalid traffic ban). Ads limited until AdMob app review /
+Play Store listing approved. Not run on Vivo Y21.
