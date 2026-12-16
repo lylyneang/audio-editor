@@ -148,3 +148,13 @@ cleartext traffic off. Client protection raises the bar, not 100%;
 real PRO verification needs Play Billing server-side later.
 573 keys x 10 = 5730 strings. JVM tests 194/194.
 Previews: previews-v1.11/. APK AudioEditor-v1.11-code12-20261217.apk.
+
+
+## v1.12 build (Gradle)
+`./gradlew assembleRelease` (JDK 17). Signing via env
+KEYSTORE_PATH/KEYSTORE_PASS/KEY_PASS/KEY_ALIAS, else unsigned.
+CI: private GitHub repo lylyneang/audio-editor, workflow
+build.yml, secrets KEYSTORE_B64/KEYSTORE_PASS/KEY_PASS.
+AdMob TEST IDs in AdsConfig.java + AndroidManifest.xml;
+replace all with Lyly's real IDs before release. PRO
+subscription product id: pro_monthly ($2/month).

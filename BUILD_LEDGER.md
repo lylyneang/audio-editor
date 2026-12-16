@@ -227,3 +227,28 @@ mismatches, no tofu symbols. JVM tests 194/194 (178 + 6 WatchAds +
 v1.11 code12, native LAME lib + network config in APK.
 Previews previews-v1.11/ (watch ads 1/3 + settings card + contact
 sheet, mixed Khmer+Latin fonts, no boxes). Not run on Vivo Y21.
+
+## v1.12 code13 — 2026-12-17 (real AdMob + Play Billing)
+AudioEditor-v1.12-code13-20261217.apk, 5,702,682 bytes,
+sha256 7b1a85fec9ff1509f451573dba73ab71d51746b8d43f069aa134f1875ef146e3,
+com.lyly.audioeditor v1.12 code13 minSdk24 target34.
+NEW signing key (audioeditor.keystore, cert SHA-256
+5b7ae69e...8bc32b; Security.CERT_X updated to match).
+Different key from v1.11 debug cert: uninstall v1.11 first,
+account/PRO data on phone is lost.
+Gradle migration (AGP 8.5.2, layout unchanged: src/ res/
+manifest root native/lib), GitHub Actions private repo
+lylyneang/audio-editor run 49886471278 success.
+Real Google AdMob: UMP consent first, adaptive banner top
+(Free only), interstitial 1 per feature entry (never blocks),
+rewarded 3 earned = PRO 24h. Google TEST IDs in AdsConfig
++ manifest until Lyly's real AdMob IDs. Play Billing 7.1.1
+subscription pro_monthly ($2/month in Play Console), buy +
+restore + acknowledge, PRO stored HMAC-locked (pro_sub_tag).
+Simulated ads + PRO test toggle + AdMob-ID field removed.
+INTERNET/AD_ID/BILLING permissions. Privacy policy text
+in-app 10 languages + UMP privacy options; hosted URL
+still empty (AdsConfig.PRIVACY_POLICY_URL).
+594 keys x 10 = 5940 strings, 0 missing T() literals.
+JVM tests 202/202. Not run on Vivo Y21; test ads + billing
+need phone / Play Console product to verify end to end.
