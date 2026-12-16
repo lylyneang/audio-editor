@@ -579,7 +579,7 @@ public class TestMain {
         check("sec tag domain separated", !Security.tag("a", "x").equals(Security.tag("b", "x")));
 
         // v1.12 AdMob/Billing config + subscription HMAC
-        check("ads test ids flagged", AdsConfig.usingTestIds());
+        check("ads real ids not test", !AdsConfig.usingTestIds());
         check("ads product pro_monthly", "pro_monthly".equals(AdsConfig.PRO_PRODUCT_ID));
         check("ads units distinct", !AdsConfig.BANNER_UNIT_ID.equals(AdsConfig.INTERSTITIAL_UNIT_ID)
                 && !AdsConfig.INTERSTITIAL_UNIT_ID.equals(AdsConfig.REWARDED_UNIT_ID));
