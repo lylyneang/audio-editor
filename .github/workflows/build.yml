@@ -16,8 +16,8 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/test-classes
-          javac -cp "$ANDROID_HOME/platforms/android-34/android.jar" -d /tmp/test-classes src/com/lyly/audioeditor/Account.java src/com/lyly/audioeditor/AudioEngine.java src/com/lyly/audioeditor/WatchAds.java src/com/lyly/audioeditor/Security.java src/com/lyly/audioeditor/AdsConfig.java src/com/lyly/audioeditor/Strings.java tests/TestMain.java
-          java -cp "/tmp/test-classes:$ANDROID_HOME/platforms/android-34/android.jar" TestMain | tail -5
+          javac -cp "$ANDROID_HOME/platforms/android-35/android.jar" -d /tmp/test-classes src/com/lyly/audioeditor/Account.java src/com/lyly/audioeditor/AudioEngine.java src/com/lyly/audioeditor/WatchAds.java src/com/lyly/audioeditor/Security.java src/com/lyly/audioeditor/AdsConfig.java src/com/lyly/audioeditor/Strings.java tests/TestMain.java
+          java -cp "/tmp/test-classes:$ANDROID_HOME/platforms/android-35/android.jar" TestMain | tail -5
       - name: Decode signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
@@ -30,8 +30,10 @@ jobs:
           KEY_ALIAS: audioeditor
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --stacktrace
+          ./gradlew assembleRelease bundleRelease --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: AudioEditor-APK
-          path: build/outputs/apk/release/*.apk
+          path: |
+            build/outputs/apk/release/*.apk
+            build/outputs/bundle/release/*.aab
