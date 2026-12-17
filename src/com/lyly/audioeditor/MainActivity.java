@@ -2677,8 +2677,6 @@ public class MainActivity extends Activity {
                 final double fadeSec = fadeSb.getProgress() / 10.0;
                 final boolean fi = fadeIn.isChecked(), fo = fadeOut.isChecked();
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "trim", extFor(format));
                 runJob(T("Trim កាត់ខ្លី"), new Job() {
                     @Override public List<File> run() throws Exception {
@@ -2862,8 +2860,6 @@ public class MainActivity extends Activity {
                 for (Uri u : files) if (u != null) chosen.add(u);
                 final double xf = xfade.getProgress() / 10.0;
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "merge", extFor(format));
                 runJob(T("Merge ភ្ជាប់គ្នា"), new Job() {
                     @Override public List<File> run() throws Exception {
@@ -2924,8 +2920,6 @@ public class MainActivity extends Activity {
                 final double v2 = vol2.getProgress() / 100.0;
                 final double d = delay.getProgress() / 10.0;
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "mix", extFor(format));
                 runJob(T("Mix លាយសម្លេង"), new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3049,8 +3043,6 @@ public class MainActivity extends Activity {
                 }
                 if (slots.size() < 2) { toast(T("ជ្រើសយ៉ាងតិច ២ បទ (មិន Mute) សិន")); return; }
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "multitrack", extFor(format));
                 runJob("Multi-track Edit", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3135,8 +3127,6 @@ public class MainActivity extends Activity {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
                 final double factor = (100 + gainSb.getProgress()) / 100.0;
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "volume", extFor(format));
                 runJob("Volume Booster", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3193,8 +3183,6 @@ public class MainActivity extends Activity {
                 final double end = endSb.getProgress() / 10.0;
                 if (end <= start) { toast(T("ពេលបញ្ចប់ ត្រូវធំជាងពេលចាប់ផ្តើម")); return; }
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "audio-from-video", extFor(format));
                 runJob("Video to MP3", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3313,8 +3301,6 @@ public class MainActivity extends Activity {
                 double[] levels = {0.25, 0.5, 0.85};
                 final double s = levels[Math.min(2, strength.getCheckedRadioButtonId() - 1)];
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "noise-clean", extFor(format));
                 runJob("Noise Remover", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3404,8 +3390,6 @@ public class MainActivity extends Activity {
                 final double[] gains = new double[5];
                 for (int i = 0; i < 5; i++) gains[i] = eq[i].getProgress() - 12;
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "equalizer", extFor(format));
                 runJob("Equalizer", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3792,8 +3776,6 @@ public class MainActivity extends Activity {
                 final int fx = effect.getCheckedRadioButtonId() - 1;
                 final double s = strength.getProgress() / 100.0;
                 final boolean norm = normalize.isChecked();
-                final double comp = compSb.getProgress() / 100.0;
-                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "voice-changed", extFor(format));
                 runJob(T("Voice Changer ប្តូរសម្លេង"), new Job() {
                     @Override public List<File> run() throws Exception {
