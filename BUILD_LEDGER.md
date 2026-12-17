@@ -294,3 +294,18 @@ release restore. New strings x10 languages. Tests 219/219 PASS
 test IDs present x4 in dex/manifest, real IDs absent, LivePreview/
 LiveDsp in dex. NOT phone-tested (no Vivo Y21 here) — live feel,
 AudioTrack latency and decode of his files need his phone test.
+| 2026-12-17 | AudioEditor-v1.16-code17-20261217.apk | 5702686 | 8f80fa218a016caff62cefde9f918fa938392a1a5bebce617c953797a97ee357 | com.lyly.audioeditor | 1.16 (code 17) | Same keystore/cert as v1.12+ — installs over, no uninstall |
+
+v1.16 (Lyly batch): no working panel/toast anywhere; waveform
+display deleted entirely; work screens short labels only (long
+info paragraphs removed, presets Loud/Clear/Warm/Punchy, voice
+Deep/Chipmunk/Robot/Echo/Reverb, EQ Flat/Bass/Vocal/Treble);
+AI Mastering renamed Sound Mastering (correct English) with
+stronger chain: high-pass 30Hz, 5-band EQ, de-esser, stereo
+width, compressor threshold/ratio, loudness toward -14 LUFS
+approx, limiter ceiling; live preview same chain; Auto apply
+and every export auto-play result immediately. TEST AdMob IDs.
+GitHub Actions run 50015816752 success, commit 57b868db.
+Verified in APK dex: Sound Mastering present; AI Mastering /
+working-panel / waveform strings absent; test IDs present,
+real IDs absent. NOT phone-tested (no Vivo Y21 here).
