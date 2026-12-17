@@ -3277,9 +3277,9 @@ public class MainActivity extends Activity {
 
         LinearLayout c2 = card(T("២. កម្រិតសម្អាត"));
         final RadioGroup strength = radioChoice(c2, new String[]{
-                T("ស្រាល — រក្សាសម្លេងដើមច្រើន"),
-                T("មធ្យម — តុល្យភាព"),
-                T("ខ្លាំង — ស្ងាត់ជាង តែសម្លេងអាចស្តើង")}, 1);
+                T("ស្រាល"),
+                T("មធ្យម"),
+                T("ខ្លាំង")}, 1);
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីសម្អាត"), true);
         c2.addView(normalize);
         syncBox[0] = new Runnable() {
@@ -3363,7 +3363,7 @@ public class MainActivity extends Activity {
                 {-4, -2, 5, 6, 3},        // Vocal
                 {-2, 0, 2, 6, 9},         // Treble
         };
-        final String[] presetNames = {T("Flat ធម្មតា"), T("Bass បាសខ្លាំង"), T("Vocal សម្លេងច្រៀង"), T("Treble ខ្ពស់ច្បាស់")};
+        final String[] presetNames = {"Flat", "Bass", "Vocal", "Treble"};
         LinearLayout prow = new LinearLayout(this);
         prow.setOrientation(LinearLayout.HORIZONTAL);
         for (int i = 0; i < presets.length; i++) {
@@ -3372,7 +3372,6 @@ public class MainActivity extends Activity {
                     new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     for (int b = 0; b < 5; b++) eq[b].setProgress(presets[idx][b] + 12);
-                    toast("Preset " + presetNames[idx] + "");
                 }
             }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
@@ -3751,11 +3750,11 @@ public class MainActivity extends Activity {
 
         LinearLayout c2 = card(T("២. ជ្រើសសម្លេងថ្មី"));
         final RadioGroup effect = radioChoice(c2, new String[]{
-                T("Deep — សម្លេងធ្ងន់ជ្រៅ"),
-                T("Chipmunk — សម្លេងតូចខ្ពស់"),
-                T("Robot — សម្លេងរ៉ូបូត"),
-                T("Echo — សម្លេងខ្ទ័រ"),
-                T("Reverb — សម្លេងដូចក្នុងបន្ទប់ធំ")}, 0);
+                "Deep",
+                "Chipmunk",
+                "Robot",
+                "Echo",
+                "Reverb"}, 0);
         final SeekBar strength = slider(c2, T("កម្រិតប្តូរ៖ %d%%"), 100, 60);
         syncBox[0] = new Runnable() {
             @Override public void run() {
@@ -3991,8 +3990,8 @@ public class MainActivity extends Activity {
 
         LinearLayout c2 = card(T("២. Preset ស្រាប់"));
         final RadioGroup preset = radioChoice(c2, new String[]{
-                T("Loud — ខ្លាំងបំផុត"), T("Clear — ច្បាស់"),
-                T("Warm — ក្តៅទន់"), T("Punchy — បាសបុក")}, 0);
+                "Loud", "Clear",
+                "Warm", "Punchy"}, 0);
 
         LinearLayout c3 = card(T("៣. កែដោយខ្លួនឯង"));
         // loudness slider: progress 0..18 -> target -24+progress dB
@@ -4032,7 +4031,6 @@ public class MainActivity extends Activity {
                     loudSb.setProgress(12); ceilSb.setProgress(1);
                     widthSb.setProgress(120); bassSb.setProgress(18); trebSb.setProgress(13);
                 }
-                toast(T("កំណត់ Preset ហើយ"));
             }
         }));
 
@@ -4052,8 +4050,8 @@ public class MainActivity extends Activity {
                             final AudioEngine.AiMaster a = AudioEngine.aiAnalyze(pcm);
                             // Apply chosen settings to preset + sliders.
                             final String[] presetNames = {
-                                    T("Loud — ខ្លាំងបំផុត"), T("Clear — ច្បាស់"),
-                                    T("Warm — ក្តៅទន់"), T("Punchy — បាសបុក")};
+                                    "Loud", "Clear",
+                                    "Warm", "Punchy"};
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     dismissProgress(pd);
