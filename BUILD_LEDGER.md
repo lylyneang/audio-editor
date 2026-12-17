@@ -267,3 +267,30 @@ GitHub Actions run 49891231182 success; JVM tests step in CI
 202/202 PASS (real-ids check updated). WARNING: never tap own
 ads (invalid traffic ban). Ads limited until AdMob app review /
 Play Store listing approved. Not run on Vivo Y21.
+| 2026-12-17 | AudioEditor-v1.15-code16-20261217.apk | 5719066 | 010b11c8ac2616c03e60a9682fabfcd49e2b69fbcab37f09eb379b30fbad160b | com.lyly.audioeditor | 1.15 (code 16) | Same keystore/cert as v1.12-v1.14 (5b7ae69e...8bc32b) — installs over v1.12+, no uninstall |
+
+v1.15 LIVE PREVIEW (Lyly: work screens must show result immediately,
+e.g. Voice Changer changes sound instantly during playback; then
+"do the other work too"): real-time AudioTrack streaming DSP
+(LiveDsp pure-Java + LivePreview multi-track player). True-live
+while playing, position never resets, A/B effect toggle + seek +
+position on every live row: Voice Changer presets/strength
+(Deep/Chipmunk read-rate pitch, Robot/Echo/Reverb DSP), Equalizer
+5 bands + presets, Volume Booster gain, Noise Remover strength
+(HP+gate approx), Trim loop region, AI Mastering sliders/presets/AI
+(bass/treble/width/ceiling/loudness approx), Split loop first part,
+Merge sequence + crossfade, Mix volumes/delay, Insert position/
+volume (live overlay preview; export splices exactly), Multi-track
+volumes/mute, Video-to-MP3 loop region, MP3-to-Video/WAV/STT-file
+live playback. Instant-after-process: every export success dialog
+now has Play-now button; TTS pitch/speed release re-speaks instantly;
+STT partial results already live; Recorder level meter already live.
+Preview cap 8 minutes/track (stated in UI). Export MP3/WAV unchanged
+offline paths. TEST AdMob IDs in this phone-test build (safe to tap,
+no earnings); real IDs kept in AdsConfig comment + git history for
+release restore. New strings x10 languages. Tests 219/219 PASS
+(+17 live DSP). GitHub Actions run 49953315810 success, commit
+94d1ba38. Verified: aapt2 package/version/target35, apksigner cert,
+test IDs present x4 in dex/manifest, real IDs absent, LivePreview/
+LiveDsp in dex. NOT phone-tested (no Vivo Y21 here) — live feel,
+AudioTrack latency and decode of his files need his phone test.
