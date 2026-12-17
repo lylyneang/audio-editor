@@ -29,7 +29,7 @@
         <!-- AdMob app ID: Lyly real ID (AdsConfig) -->
         <meta-data
             android:name="com.google.android.gms.ads.APPLICATION_ID"
-            android:value="ca-app-pub-4152645272793712~6059970174" />
+            android:value="ca-app-pub-3940256099942544~3347511713" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

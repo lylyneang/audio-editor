@@ -124,6 +124,14 @@ public class MainActivity extends Activity {
     private final List<Uri> files = new ArrayList<Uri>(); // slots, may contain nulls
     private int pendingPickSlot = -1;
     private MediaPlayer player;
+    // v1.15 live preview (real-time DSP while playing)
+    private LivePreview live;
+    private LiveDsp.Params liveParams;
+    private Runnable liveSync;
+    private String liveKey;
+    private SeekBar liveSeek;
+    private TextView livePos;
+    private final Handler liveHandler = new Handler(Looper.getMainLooper());
     private WaveView waveView;
     private TextView infoText;
 
@@ -1365,7 +1373,14 @@ public class MainActivity extends Activity {
     }
 
     // ---- Preview playback ----
+    private void stopLive() {
+        liveHandler.removeCallbacksAndMessages(null);
+        if (live != null) { live.stop(); live = null; }
+        liveSync = null; liveKey = null;
+    }
+
     private void stopPlayer() {
+        stopLive();
         if (player != null) {
             try { player.stop(); } catch (Exception ignored) { }
             try { player.release(); } catch (Exception ignored) { }
@@ -1399,6 +1414,152 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { stopPlayer(); toast(T("ឈប់ហើយ")); }
         }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return row;
+    }
+
+
+    /**
+     * Live preview row (v1.15): Play/Pause + Stop + A/B effect toggle
+     * + seek. Controls on the screen write into params via sync
+     * (polled every 100 ms while playing), so changes are heard
+     * immediately mid-playback, position never resets.
+     */
+    private View liveRow(final int[] slots, final LiveDsp.Params params,
+                         final Runnable sync) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.addView(mutedLabel(T("ចាក់ផ្ទាល់ LIVE៖ កែអ្វីក៏ឮភ្លាមពេលកំពុងចាក់ (ឯកសារវែងចាក់ ៨ នាទីដំបូង)")));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        final Button playBtn = smallBtn(T("ចាក់សាក"), T("ចាក់សាក"),
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (live != null && live.isPlaying()
+                        && params == liveParams) {
+                    live.pause(); toast(T("ឈប់ហើយ")); return;
+                }
+                startLive(slots, params, sync, -1);
+            }
+        });
+        row.addView(playBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(smallBtn(T("|| ឈប់"), T("ឈប់ចាក់"),
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stopLive(); toast(T("ឈប់ហើយ"));
+            }
+        }), new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final CheckBox ab = toggle(T("បើក Effect (A/B)"), true);
+        ab.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                params.bypass = !ab.isChecked();
+                toast(ab.isChecked() ? T("បើក៖ ") + ab.getText()
+                        : T("បិទ៖ ") + ab.getText());
+            }
+        });
+        row.addView(ab, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        wrap.addView(row);
+        final SeekBar seek = new SeekBar(this);
+        seek.setMax(1000);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int pr,
+                                                  boolean fromUser) {
+                if (fromUser && live != null && params == liveParams)
+                    live.seekSec(live.durationSec() * pr / 1000.0);
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { }
+            @Override public void onStopTrackingTouch(SeekBar sb) { }
+        });
+        wrap.addView(seek);
+        final TextView pos = mutedLabel("0:00 / 0:00");
+        wrap.addView(pos);
+        liveSeek = seek; livePos = pos;
+        return wrap;
+    }
+
+    private void startLivePolling() {
+        liveHandler.removeCallbacksAndMessages(null);
+        liveHandler.post(new Runnable() {
+            @Override public void run() {
+                if (live == null) return;
+                if (liveSync != null) liveSync.run();
+                if (liveSeek != null && livePos != null) {
+                    double d = live.durationSec(), at = live.positionSec();
+                    if (d > 0) liveSeek.setProgress((int) (1000 * at / d));
+                    livePos.setText(fmtSec(at) + " / " + fmtSec(d));
+                }
+                liveHandler.postDelayed(this, 100);
+            }
+        });
+    }
+
+    private void startLive(final int[] slots, final LiveDsp.Params params,
+                           final Runnable sync, final double fromSec) {
+        final StringBuilder kb = new StringBuilder();
+        boolean any = false;
+        for (int sl : slots) {
+            Uri u = fileAt(sl);
+            kb.append(sl).append('=').append(u).append(';');
+            if (u != null) any = true;
+        }
+        if (!any) { toast(T("ជ្រើសឯកសារសិន")); return; }
+        final String key = kb.toString();
+        if (live != null && params == liveParams && key.equals(liveKey)) {
+            liveSync = sync;
+            if (sync != null) sync.run();
+            if (fromSec >= 0) live.seekSec(fromSec);
+            live.play();
+            startLivePolling();
+            toast(T("កំពុងចាក់សាក…"));
+            return;
+        }
+        stopPlayer();
+        final ProgressDialog pd = showProgress(T("កំពុងធ្វើ…"));
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    java.util.List<AudioEngine.Pcm> pcms =
+                            new java.util.ArrayList<AudioEngine.Pcm>();
+                    java.util.List<Integer> slotList =
+                            new java.util.ArrayList<Integer>();
+                    for (int sl : slots) {
+                        if (fileAt(sl) == null) continue;
+                        pcms.add(decodeSlot(sl));
+                        slotList.add(sl);
+                    }
+                    final AudioEngine.Pcm[] arr =
+                            pcms.toArray(new AudioEngine.Pcm[0]);
+                    final int[] slotArr = new int[slotList.size()];
+                    for (int i = 0; i < slotArr.length; i++)
+                        slotArr[i] = slotList.get(i);
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            dismissProgress(pd);
+                            if (isFinishing() || isDestroyed()) return;
+                            liveParams = params;
+                            liveSync = sync;
+                            liveKey = key;
+                            live = new LivePreview(arr, slotArr, params);
+                            if (sync != null) sync.run();
+                            if (fromSec >= 0) live.seekSec(fromSec);
+                            else if (params.loopStartSec >= 0)
+                                live.seekSec(params.loopStartSec);
+                            live.play();
+                            startLivePolling();
+                            toast(T("កំពុងចាក់សាក…"));
+                        }
+                    });
+                } catch (final Throwable t) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            dismissProgress(pd);
+                            toast(T("ចាក់មិនបានទេ៖ ") + t.getMessage());
+                        }
+                    });
+                }
+            }
+        }).start();
     }
 
     /** Waveform display drawn from normalized peaks. */
@@ -2502,6 +2663,12 @@ public class MainActivity extends Activity {
                                         }
                                     })
                                     .setNegativeButton(T("នៅផ្ទាំងនេះ"), null)
+                                    .setNeutralButton(T("ចាក់ភ្លាម"), new android.content.DialogInterface.OnClickListener() {
+                                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                                            if (done != null && !done.isEmpty())
+                                                playPreview(SimpleFileProvider.uriFor(done.get(0)), 0);
+                                        }
+                                    })
                                     .show();
                         }
                     }
@@ -2524,9 +2691,16 @@ public class MainActivity extends Activity {
 
     // ---- 1) Trim screen ----
     private void buildTrimScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "*/*", T("ជ្រើសឯកសារសម្លេង ឬវីដេអូ")));
-        c1.addView(previewRow(0, 0));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
         col.addView(waveformCard(0));
 
@@ -2551,10 +2725,16 @@ public class MainActivity extends Activity {
                 toast(T("កំណត់ពេលហើយ"));
             }
         }));
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                lp.loopStartSec = startSb.getProgress() / 10.0;
+                lp.loopEndSec = endSb.getProgress() / 10.0;
+            }
+        };
         c2.addView(actionButton(T("ចាក់សាកពីចំណុចចាប់ផ្តើម"), T("ចាក់សាកពីចំណុចកាត់"),
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
-                playPreview(fileAt(0), startSb.getProgress() / 10.0);
+                startLive(new int[]{0}, lp, liveSyncRun, startSb.getProgress() / 10.0);
             }
         }));
         col.addView(c2);
@@ -2597,9 +2777,16 @@ public class MainActivity extends Activity {
 
     // ---- 2) Split screen ----
     private void buildSplitScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "*/*", T("ជ្រើសឯកសារសម្លេង ឬវីដេអូ")));
-        c1.addView(previewRow(0, 0));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
         col.addView(waveformCard(0));
 
@@ -2614,6 +2801,17 @@ public class MainActivity extends Activity {
         c2.addView(label(T("ចំនួនផ្នែកស្មើគ្នា៖")));
         final RadioGroup parts = radioChoice(c2, new String[]{T("២ ផ្នែក"), T("៣ ផ្នែក"), T("៤ ផ្នែក")}, 0);
         final CheckBox fadeEach = toggle(T("Fade in/out ខ្លីៗ គ្រប់ផ្នែក"), true);
+        final double splitDur = dur;
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                lp.loopStartSec = 0;
+                if (mode.getCheckedRadioButtonId() == 1)
+                    lp.loopEndSec = atSb.getProgress() / 10.0;
+                else
+                    lp.loopEndSec = splitDur
+                            / (parts.getCheckedRadioButtonId() + 1);
+            }
+        };
         c2.addView(fadeEach);
         col.addView(c2);
 
@@ -2657,6 +2855,14 @@ public class MainActivity extends Activity {
 
     // ---- 3) Merge screen ----
     private void buildMergeScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
+        lp.sequence = true;
         if (files.isEmpty()) { files.add(null); files.add(null); }
         LinearLayout c1 = card(T("១. បញ្ជីឯកសារ (តាមលំដាប់ភ្ជាប់)"));
         double totalDur = 0;
@@ -2715,10 +2921,16 @@ public class MainActivity extends Activity {
             }));
         }
         c1.addView(mutedLabel(T("រយៈពេលសរុបប្រហែល៖ ") + fmtSec(totalDur)));
+        c1.addView(liveRow(new int[]{0, 1, 2, 3, 4, 5}, lp, liveSyncRun));
         col.addView(c1);
 
         LinearLayout c2 = card(T("២. បន្ថែម"));
         final SeekBar xfade = slider(c2, T("Crossfade រវាងបទ៖ %d (x0.1 វិនាទី)"), 50, 0);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                lp.seqCrossfadeSec = xfade.getProgress() / 10.0;
+            }
+        };
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីភ្ជាប់"), false);
         c2.addView(normalize);
         col.addView(c2);
@@ -2751,17 +2963,34 @@ public class MainActivity extends Activity {
 
     // ---- 4) Mix screen ----
     private void buildMixScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         LinearLayout c1 = card(T("១. បទទាំង ២"));
         c1.addView(fileSlotRow(0, T("បទទី ១"), "audio/*", T("ជ្រើសបទទី ១")));
-        c1.addView(previewRow(0, 0));
         c1.addView(fileSlotRow(1, T("បទទី ២"), "audio/*", T("ជ្រើសបទទី ២")));
-        c1.addView(previewRow(1, 0));
+        c1.addView(liveRow(new int[]{0, 1}, lp, liveSyncRun));
         col.addView(c1);
 
         LinearLayout c2 = card(T("២. កម្រិតសម្លេង និងពេលចាប់ផ្តើម"));
         final SeekBar vol1 = slider(c2, T("សម្លេងបទទី ១៖ %d%%"), 150, 100);
         final SeekBar vol2 = slider(c2, T("សម្លេងបទទី ២៖ %d%%"), 150, 100);
         final SeekBar delay = slider(c2, T("បទទី ២ ចាប់ផ្តើមយឺត៖ %d (x0.1 វិនាទី)"), 300, 0);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                double[] g = new double[8]; java.util.Arrays.fill(g, 1);
+                g[0] = vol1.getProgress() / 100.0;
+                g[1] = vol2.getProgress() / 100.0;
+                lp.trackGain = g;
+                double[] d = new double[8];
+                d[1] = delay.getProgress() / 10.0;
+                lp.trackDelaySec = d;
+            }
+        };
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីលាយ (កុំឱ្យសម្លេងបែក)"), true);
         c2.addView(normalize);
         col.addView(c2);
@@ -2791,11 +3020,17 @@ public class MainActivity extends Activity {
 
     // ---- 5) Insert screen ----
     private void buildInsertScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         LinearLayout c1 = card(T("១. បទដើម និងបទបញ្ចូល"));
         c1.addView(fileSlotRow(0, T("បទដើម"), "audio/*", T("ជ្រើសបទដើម")));
-        c1.addView(previewRow(0, 0));
         c1.addView(fileSlotRow(1, T("បទបញ្ចូល"), "audio/*", T("ជ្រើសបទបញ្ចូល")));
-        c1.addView(previewRow(1, 0));
+        c1.addView(liveRow(new int[]{0, 1}, lp, liveSyncRun));
         col.addView(c1);
 
         final double dur = fileAt(0) == null ? 60 : Math.max(1,
@@ -2804,6 +3039,16 @@ public class MainActivity extends Activity {
         final SeekBar atSb = slider(c2, T("បញ្ចូលត្រង់៖ %d (x0.1 វិនាទី)"),
                 (int) (dur * 10), 0);
         final SeekBar volSb = slider(c2, T("សម្លេងបទបញ្ចូល៖ %d%%"), 150, 100);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                double[] g = new double[8]; java.util.Arrays.fill(g, 1);
+                g[1] = volSb.getProgress() / 100.0;
+                lp.trackGain = g;
+                double[] d = new double[8];
+                d[1] = atSb.getProgress() / 10.0;
+                lp.trackDelaySec = d;
+            }
+        };
         final CheckBox fadeIns = toggle(T("Fade in/out បទបញ្ចូល"), true);
         c2.addView(fadeIns);
         col.addView(c2);
@@ -2832,6 +3077,13 @@ public class MainActivity extends Activity {
 
     // ---- 6) Multi-track screen ----
     private void buildMultiScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         final SeekBar[] vols = new SeekBar[4];
         final CheckBox[] mutes = new CheckBox[4];
         for (int i = 0; i < 4; i++) {
@@ -2842,9 +3094,20 @@ public class MainActivity extends Activity {
             vols[i] = slider(c, T("សម្លេង៖ %d%%"), 150, 100);
             mutes[i] = toggle(T("បិទសម្លេងបទនេះ (Mute)"), false);
             c.addView(mutes[i]);
-            c.addView(previewRow(slot, 0));
             col.addView(c);
         }
+        LinearLayout liveCard = card(T("ចាក់ផ្ទាល់ LIVE"));
+        liveCard.addView(liveRow(new int[]{0, 1, 2, 3}, lp, liveSyncRun));
+        col.addView(liveCard);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                double[] g = new double[8]; java.util.Arrays.fill(g, 1);
+                for (int i = 0; i < 4; i++)
+                    g[i] = mutes[i].isChecked() ? 0
+                            : vols[i].getProgress() / 100.0;
+                lp.trackGain = g;
+            }
+        };
         LinearLayout c2 = card(T("បន្ថែម"));
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីលាយ"), true);
         c2.addView(normalize);
@@ -2886,14 +3149,26 @@ public class MainActivity extends Activity {
 
     // ---- 7) Volume Booster screen ----
     private void buildVolumeScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
-        c1.addView(previewRow(0, 0));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
         col.addView(waveformCard(0));
 
         LinearLayout c2 = card(T("២. កម្រិតសម្លេង"));
         final SeekBar gainSb = slider(c2, T("បង្កើនដល់៖ %d%%"), 200, 50);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                lp.gainFactor = (100 + gainSb.getProgress()) / 100.0;
+            }
+        };
         // slider shows 0..200; display is offset in save (100 + progress)
         final CheckBox normalize = toggle(T("Normalize សិន មុនបង្កើន (សម្លេងស្មើ)"), false);
         c2.addView(normalize);
@@ -2954,8 +3229,16 @@ public class MainActivity extends Activity {
 
     // ---- 8) Video to MP3 screen ----
     private void buildV2Mp3Screen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         LinearLayout c1 = card(T("១. ជ្រើសវីដេអូ"));
         c1.addView(fileSlotRow(0, T("វីដេអូ"), "video/*", T("ជ្រើសវីដេអូ")));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         if (fileAt(0) != null) {
             c1.addView(mutedLabel(videoInfo(fileAt(0))));
         }
@@ -2968,6 +3251,12 @@ public class MainActivity extends Activity {
         final SeekBar endSb = slider(c2, T("បញ្ចប់៖ %d (x0.1 វិនាទី)"),
                 (int) (dur * 10), (int) (dur * 10));
         final CheckBox normalize = toggle(T("Normalize សម្លេងដែលដកបាន"), false);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                lp.loopStartSec = startSb.getProgress() / 10.0;
+                lp.loopEndSec = endSb.getProgress() / 10.0;
+            }
+        };
         c2.addView(normalize);
         c2.addView(mutedLabel(T("ជ្រើសរក្សាទុកជា MP3 ឬ WAV នៅខាងក្រោម។ MP3 ពិត (192 kbps)។")));
         col.addView(c2);
@@ -3016,7 +3305,8 @@ public class MainActivity extends Activity {
     private void buildMp32VScreen(LinearLayout col) {
         LinearLayout c1 = card(T("១. សម្លេង និងរូបភាព"));
         c1.addView(fileSlotRow(0, T("សម្លេង"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
-        c1.addView(previewRow(0, 0));
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        c1.addView(liveRow(new int[]{0}, lp, null));
         c1.addView(fileSlotRow(1, T("រូបភាព"), "image/*", T("ជ្រើសរូបភាព")));
         if (fileAt(1) != null) {
             ImageView iv = new ImageView(this);
@@ -3061,9 +3351,17 @@ public class MainActivity extends Activity {
 
     // ---- 10) Noise Remover screen ----
     private void buildNoiseScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
+        lp.noiseOn = true;
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
-        c1.addView(previewRow(0, 0));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
         col.addView(waveformCard(0));
 
@@ -3074,6 +3372,13 @@ public class MainActivity extends Activity {
                 T("ខ្លាំង — ស្ងាត់ជាង តែសម្លេងអាចស្តើង")}, 1);
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីសម្អាត"), true);
         c2.addView(normalize);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                double[] levels = {0.25, 0.5, 0.85};
+                lp.noiseStrength = levels[Math.min(2,
+                        Math.max(0, strength.getCheckedRadioButtonId() - 1))];
+            }
+        };
         c2.addView(mutedLabel(T("ការសម្អាតមូលដ្ឋាន (high-pass + noise gate)៖ ជួយសម្លេងរំខានថេរ និងសម្លេងទាបក្នុងចន្លោះស្ងាត់ មិនមែន AI ដកសម្លេងរំខានពេញលេញទេ។")));
         col.addView(c2);
 
@@ -3118,9 +3423,17 @@ public class MainActivity extends Activity {
     }
 
     private void buildEqScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
+        lp.eqOn = true;
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
-        c1.addView(previewRow(0, 0));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
         col.addView(waveformCard(0));
 
@@ -3129,6 +3442,13 @@ public class MainActivity extends Activity {
                 T("3.6 kHz ច្បាស់"), T("14 kHz ខ្ពស់")};
         final SeekBar[] eq = new SeekBar[5];
         for (int i = 0; i < 5; i++) eq[i] = eqSlider(c2, bands[i]);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                double[] g = new double[5];
+                for (int i = 0; i < 5; i++) g[i] = eq[i].getProgress() - 12;
+                lp.eqDb = g;
+            }
+        };
         final int[][] presets = {
                 {0, 0, 0, 0, 0},          // Flat
                 {8, 6, 0, 2, 4},          // Bass
@@ -3237,6 +3557,34 @@ public class MainActivity extends Activity {
         final RadioGroup lang = radioChoice(c2, languageOptions(), Strings.lang);
         final SeekBar pitch = slider(c2, T("កម្ពស់សម្លេង Pitch៖ %d%%"), 200, 100);
         final SeekBar speed = slider(c2, T("ល្បឿនអាន Speed៖ %d%%"), 200, 100);
+        // Re-speak instantly when pitch/speed slider is released.
+        SeekBar.OnSeekBarChangeListener ttsLive =
+                new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int pr,
+                                                  boolean fromUser) {
+                // Update the slider label (previous sibling).
+                try {
+                    LinearLayout par = (LinearLayout) sb.getParent();
+                    int idx = par.indexOfChild(sb);
+                    TextView lab = (TextView) par.getChildAt(idx - 1);
+                    String fmt = sb == pitch
+                            ? T("កម្ពស់សម្លេង Pitch៖ %d%%")
+                            : T("ល្បឿនអាន Speed៖ %d%%");
+                    lab.setText(String.format(Locale.US, fmt, pr));
+                } catch (Exception ignored) { }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                String t = text.getText().toString().trim();
+                if (!t.isEmpty() && applyTtsSettings(lang, pitch, speed)) {
+                    tts.speak(t, TextToSpeech.QUEUE_FLUSH, null,
+                            "pou-tts-preview");
+                    toast(T("កំពុងអាន…"));
+                }
+            }
+        };
+        pitch.setOnSeekBarChangeListener(ttsLive);
+        speed.setOnSeekBarChangeListener(ttsLive);
         col.addView(c2);
 
         LinearLayout btns = new LinearLayout(this);
@@ -3394,7 +3742,7 @@ public class MainActivity extends Activity {
 
         LinearLayout c3 = card(T("៣. ឯកសារសម្លេង (ចាក់ស្តាប់)"));
         c3.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
-        c3.addView(previewRow(0, 0));
+        c3.addView(liveRow(new int[]{0}, new LiveDsp.Params(), null));
         c3.addView(mutedLabel(T("ចំណាំត្រង់ៗ៖ Android បំប្លែងបានតែសម្លេងនិយាយផ្ទាល់ចូលមីក្រូទេ មិនអាចអានឯកសារដោយផ្ទាល់បានទេ។ ចាក់ឯកសារស្តាប់ ហើយនិយាយតាម ឬប្រើមីក្រូខាងលើ។")));
         col.addView(c3);
 
@@ -3484,9 +3832,16 @@ public class MainActivity extends Activity {
 
     // ---- 14) Voice Changer screen ----
     private void buildVoiceScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
-        c1.addView(previewRow(0, 0));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
         col.addView(waveformCard(0));
 
@@ -3498,6 +3853,12 @@ public class MainActivity extends Activity {
                 T("Echo — សម្លេងខ្ទ័រ"),
                 T("Reverb — សម្លេងដូចក្នុងបន្ទប់ធំ")}, 0);
         final SeekBar strength = slider(c2, T("កម្រិតប្តូរ៖ %d%%"), 100, 60);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                lp.voiceFx = effect.getCheckedRadioButtonId() - 1;
+                lp.voiceStrength = strength.getProgress() / 100.0;
+            }
+        };
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីប្តូរ"), true);
         c2.addView(normalize);
         c2.addView(mutedLabel(T("Deep/Chipmunk ប្តូរកម្ពស់សម្លេង (រយៈពេលនឹងខ្លី/វែងតាម)។ Robot/Echo/Reverb រក្សារយៈពេលប្រហែលដើម។")));
@@ -3712,9 +4073,17 @@ public class MainActivity extends Activity {
     // ---- 16) Convert to WAV screen ----
     // ---- 17) Mastering screen (v1.8) ----
     private void buildMasteringScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        final Runnable[] syncBox = new Runnable[1];
+        Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
+        lp.masterOn = true;
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "*/*", T("ជ្រើសឯកសារសម្លេង ឬវីដេអូ")));
-        c1.addView(previewRow(0, 0));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
         col.addView(waveformCard(0));
 
@@ -3735,6 +4104,15 @@ public class MainActivity extends Activity {
         final SeekBar trebSb = slider(c3, T("ខ្ពស់ Treble៖ %d (ដក ១២ = dB)"), 24, 12);
         final CheckBox normalize = toggle(T("Normalize — កែសម្លេងឱ្យស្មើកម្រិត"), true);
         c3.addView(normalize);
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                lp.masterBassDb = bassSb.getProgress() - 12;
+                lp.masterTrebDb = trebSb.getProgress() - 12;
+                lp.masterWidth = widthSb.getProgress() / 100.0;
+                lp.masterCeilingDb = -ceilSb.getProgress();
+                lp.masterGainDb = (-24 + loudSb.getProgress()) + 14;
+            }
+        };
         c3.addView(actionButton(T("ប្រើ Preset ទៅលើ Slider"), T("អនុវត្ត Preset Mastering"),
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -3883,7 +4261,8 @@ public class MainActivity extends Activity {
     private void buildWavScreen(LinearLayout col) {
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "*/*", T("ជ្រើសឯកសារសម្លេង ឬវីដេអូ")));
-        c1.addView(previewRow(0, 0));
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        c1.addView(liveRow(new int[]{0}, lp, null));
         col.addView(c1);
 
         final double dur = fileAt(0) == null ? -1

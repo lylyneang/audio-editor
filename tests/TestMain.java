@@ -3,6 +3,7 @@ import com.lyly.audioeditor.AudioEngine;
 import com.lyly.audioeditor.WatchAds;
 import com.lyly.audioeditor.Security;
 import com.lyly.audioeditor.AdsConfig;
+import com.lyly.audioeditor.LiveDsp;
 import com.lyly.audioeditor.AudioEngine.Pcm;
 import java.util.Arrays;
 
@@ -579,7 +580,7 @@ public class TestMain {
         check("sec tag domain separated", !Security.tag("a", "x").equals(Security.tag("b", "x")));
 
         // v1.12 AdMob/Billing config + subscription HMAC
-        check("ads real ids not test", !AdsConfig.usingTestIds());
+        check("ads v1.15 test ids for phone test", AdsConfig.usingTestIds());
         check("ads product pro_monthly", "pro_monthly".equals(AdsConfig.PRO_PRODUCT_ID));
         check("ads units distinct", !AdsConfig.BANNER_UNIT_ID.equals(AdsConfig.INTERSTITIAL_UNIT_ID)
                 && !AdsConfig.INTERSTITIAL_UNIT_ID.equals(AdsConfig.REWARDED_UNIT_ID));
@@ -590,6 +591,98 @@ public class TestMain {
         check("sec pro sub tag not 24h tag", !Security.proValid(1893456000000L, "lyly@example.com", stag));
         check("watchads earned-only counting", WatchAds.afterAd(WatchAds.afterAd(WatchAds.afterAd(0))) == 3
                 && !WatchAds.isComplete(WatchAds.afterAd(WatchAds.afterAd(0))));
+
+
+        // v1.15 live preview DSP
+        LiveDsp.Params lp = new LiveDsp.Params();
+        lp.voiceFx = 0; lp.voiceStrength = 0.6;
+        check("live deep rate <1", LiveDsp.rateFor(lp) < 1.0 && LiveDsp.rateFor(lp) > 0.5);
+        lp.voiceFx = 1;
+        check("live chipmunk rate >1", LiveDsp.rateFor(lp) > 1.0);
+        lp.bypass = true;
+        check("live bypass rate 1", LiveDsp.rateFor(lp) == 1.0);
+        lp.bypass = false; lp.voiceFx = 2;
+        check("live robot rate 1", LiveDsp.rateFor(lp) == 1.0);
+        double[] loop = LiveDsp.clampLoop(5, 3, 60);
+        check("live loop invalid fixed", loop[0] == 5 && loop[1] == 60);
+        loop = LiveDsp.clampLoop(-2, 999, 60);
+        check("live loop clamped", loop[0] == 0 && loop[1] == 60);
+        loop = LiveDsp.clampLoop(10, 20, 60);
+        check("live loop kept", loop[0] == 10 && loop[1] == 20);
+        // Gain live: process tone, louder after gain change, no restart state
+        LiveDsp.Engine eng = new LiveDsp.Engine(44100, 2);
+        LiveDsp.Params gp = new LiveDsp.Params();
+        short[] blk = new short[4096 * 2];
+        for (int i = 0; i < blk.length; i++) blk[i] = 4000;
+        short[] b1 = blk.clone(); eng.process(b1, 4096, gp);
+        check("live unity gain approx", Math.abs(b1[b1.length-1] - 4000) < 400);
+        gp.gainFactor = 2.0;
+        short[] b2 = blk.clone(); eng.process(b2, 4096, gp);
+        short[] b3 = blk.clone(); eng.process(b3, 4096, gp);
+        check("live gain doubles", b3[b3.length-1] > 7000);
+        // Bypass leaves samples untouched
+        gp.bypass = true; short[] b4 = blk.clone(); eng.process(b4, 4096, gp);
+        check("live bypass exact", b4[100] == 4000 && b4[b4.length-1] == 4000);
+        gp.bypass = false;
+        // EQ bass boost raises low tone level vs flat
+        LiveDsp.Engine eng2 = new LiveDsp.Engine(44100, 1);
+        LiveDsp.Params ep = new LiveDsp.Params(); ep.eqOn = true;
+        ep.eqDb = new double[]{12,0,0,0,0};
+        double eFlat = 0, eBoost = 0;
+        for (int blkI = 0; blkI < 20; blkI++) {
+            short[] toneB = new short[4096];
+            for (int i = 0; i < 4096; i++)
+                toneB[i] = (short)(6000*Math.sin(2*Math.PI*60*(blkI*4096+i)/44100.0));
+            short[] flatB = toneB.clone();
+            LiveDsp.Params fp = new LiveDsp.Params();
+            new LiveDsp.Engine(44100,1).process(flatB, 4096, fp);
+            eng2.process(toneB, 4096, ep);
+            if (blkI > 10) for (int i = 0; i < 4096; i++) {
+                eFlat += Math.abs(flatB[i]); eBoost += Math.abs(toneB[i]);
+            }
+        }
+        check("live eq bass boost louder", eBoost > eFlat * 1.3);
+        // Robot/echo/reverb/noise/master produce finite changed output
+        for (int fx = 2; fx <= 4; fx++) {
+            LiveDsp.Params vp = new LiveDsp.Params();
+            vp.voiceFx = fx; vp.voiceStrength = 0.8;
+            LiveDsp.Engine ve = new LiveDsp.Engine(44100, 2);
+            short[] vb = new short[8192];
+            for (int i = 0; i < vb.length; i++)
+                vb[i] = (short)(8000*Math.sin(2*Math.PI*440*i/44100.0));
+            short[] origB = vb.clone();
+            for (int k = 0; k < 5; k++) ve.process(vb, 4096, vp);
+            boolean changed = false;
+            for (int i = 0; i < vb.length; i++) if (vb[i] != origB[i]) changed = true;
+            check("live voice fx " + fx + " changes sound", changed);
+        }
+        LiveDsp.Params np = new LiveDsp.Params();
+        np.noiseOn = true; np.noiseStrength = 0.85;
+        LiveDsp.Engine ne = new LiveDsp.Engine(44100, 1);
+        short[] quietB = new short[44100];
+        for (int i = 0; i < quietB.length; i++) quietB[i] = 200;
+        for (int k = 0; k < 10; k++) ne.process(quietB, 4096, np);
+        check("live noise gate quiets hiss", Math.abs(quietB[4000]) < 200);
+        LiveDsp.Params mp = new LiveDsp.Params();
+        mp.masterOn = true; mp.masterGainDb = 12; mp.masterCeilingDb = -1;
+        LiveDsp.Engine me = new LiveDsp.Engine(44100, 2);
+        short[] mb = new short[8192];
+        for (int i = 0; i < mb.length; i++) mb[i] = 20000;
+        for (int k = 0; k < 5; k++) me.process(mb, 4096, mp);
+        int mPeak = 0; for (short v : mb) mPeak = Math.max(mPeak, Math.abs(v));
+        check("live master ceiling soft limit", mPeak <= 32767 && mPeak > 20000);
+        // Preset switch mid-stream: same engine, fx change takes effect
+        LiveDsp.Params sp = new LiveDsp.Params(); sp.voiceFx = -1;
+        LiveDsp.Engine se = new LiveDsp.Engine(44100, 1);
+        short[] sb = new short[4096];
+        for (int i = 0; i < sb.length; i++)
+            sb[i] = (short)(8000*Math.sin(2*Math.PI*440*i/44100.0));
+        short[] dry = sb.clone(); se.process(dry, 4096, sp);
+        sp.voiceFx = 2; sp.voiceStrength = 1.0;
+        short[] wet = sb.clone(); se.process(wet, 4096, sp);
+        boolean diff = false;
+        for (int i = 0; i < sb.length; i++) if (dry[i] != wet[i]) diff = true;
+        check("live preset switch mid-playback", diff);
 
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
