@@ -972,40 +972,6 @@ public class AudioEngine {
         return out;
     }
 
-    /**
-     * Normalized peak (0..1) of each of {@code buckets} equal slices
-     * of the audio, for drawing a waveform. The bucket count is
-     * clamped to 1..512; silence and empty audio give all zeros.
-     */
-    public static double[] waveformPeaks(Pcm in, int buckets) {
-        checkPcm(in);
-        int count = Math.max(1, Math.min(512, buckets));
-        double[] peaks = new double[count];
-        int channels = in.channels;
-        int frames = in.data.length / channels;
-        if (frames == 0) {
-            return peaks;
-        }
-        for (int i = 0; i < count; i++) {
-            int start = (int) ((long) i * frames / count);
-            int end = (int) ((long) (i + 1) * frames / count);
-            if (end <= start) {
-                end = start + 1; // more buckets than frames
-            }
-            int max = 0;
-            for (int f = start; f < end; f++) {
-                for (int c = 0; c < channels; c++) {
-                    int v = Math.abs((int) in.data[f * channels + c]);
-                    if (v > max) {
-                        max = v;
-                    }
-                }
-            }
-            peaks[i] = Math.min(1.0, max / 32768.0);
-        }
-        return peaks;
-    }
-
     /** Copy of a Pcm, trimmed to whole frames. */
     private static Pcm copyPcm(Pcm in) {
         int samples = (in.data.length / in.channels) * in.channels;

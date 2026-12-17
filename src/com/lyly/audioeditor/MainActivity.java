@@ -13,9 +13,7 @@ import android.content.pm.Signature;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaMetadataRetriever;
@@ -71,7 +69,7 @@ import java.util.Locale;
  * (banner top / interstitial / rewarded 3 = PRO 24h) and
  * Play Billing PRO subscription pro_monthly ($2/month).
  * Google TEST ad IDs until Lyly's real IDs (AdsConfig).
- * Every button press shows visible T("កំពុងធ្វើ…") feedback.
+ * No working panel/toast (user request v1.16); errors still show.
  */
 public class MainActivity extends Activity {
 
@@ -132,7 +130,6 @@ public class MainActivity extends Activity {
     private SeekBar liveSeek;
     private TextView livePos;
     private final Handler liveHandler = new Handler(Looper.getMainLooper());
-    private WaveView waveView;
     private TextView infoText;
 
     // v1.3 Creative state
@@ -930,10 +927,10 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------
-    // Shared UI helpers (every control shows progress feedback)
+    // Shared UI helpers (no working panel/toast, user request v1.16)
     // ------------------------------------------------------------------
     private void busy(String actionKhmer) {
-        toast(T("កំពុងធ្វើ៖ ") + actionKhmer + " …");
+        // User request v1.16: no working panel/toast anywhere.
     }
 
     private void toast(String msg) {
@@ -1190,10 +1187,7 @@ public class MainActivity extends Activity {
         c.setTextSize(14);
         c.setChecked(checked);
         c.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                CheckBox cb = (CheckBox) v;
-                toast((cb.isChecked() ? T("បើក៖ ") : T("បិទ៖ ")) + cb.getText());
-            }
+            @Override public void onClick(View v) { }
         });
         return c;
     }
@@ -1212,9 +1206,7 @@ public class MainActivity extends Activity {
                 lab.setText(String.format(Locale.US, labelFmt, p));
             }
             @Override public void onStartTrackingTouch(SeekBar s) { }
-            @Override public void onStopTrackingTouch(SeekBar s) {
-                toast(lab.getText().toString());
-            }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
         });
         parent.addView(sb);
         return sb;
@@ -1234,10 +1226,7 @@ public class MainActivity extends Activity {
         }
         rg.check(checkedIndex + 1);
         rg.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
-            @Override public void onCheckedChanged(RadioGroup g, int id) {
-                RadioButton rb = (RadioButton) g.findViewById(id);
-                if (rb != null) toast(T("ជ្រើស៖ ") + rb.getText());
-            }
+            @Override public void onCheckedChanged(RadioGroup g, int id) { }
         });
         parent.addView(rg);
         return rg;
@@ -1397,7 +1386,6 @@ public class MainActivity extends Activity {
             player.prepare();
             if (fromSec > 0) player.seekTo((int) (fromSec * 1000));
             player.start();
-            toast(T("កំពុងចាក់សាក…"));
         } catch (Exception e) {
             toast(T("ចាក់មិនបានទេ៖ ") + e.getMessage());
             stopPlayer();
@@ -1411,7 +1399,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { playPreview(fileAt(slot), fromSec); }
         }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row.addView(smallBtn(T("|| ឈប់"), T("ឈប់ចាក់"), new View.OnClickListener() {
-            @Override public void onClick(View v) { stopPlayer(); toast(T("ឈប់ហើយ")); }
+            @Override public void onClick(View v) { stopPlayer(); }
         }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return row;
     }
@@ -1427,7 +1415,6 @@ public class MainActivity extends Activity {
                          final Runnable sync) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.addView(mutedLabel(T("ចាក់ផ្ទាល់ LIVE៖ កែអ្វីក៏ឮភ្លាមពេលកំពុងចាក់ (ឯកសារវែងចាក់ ៨ នាទីដំបូង)")));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         final Button playBtn = smallBtn(T("ចាក់សាក"), T("ចាក់សាក"),
@@ -1435,7 +1422,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 if (live != null && live.isPlaying()
                         && params == liveParams) {
-                    live.pause(); toast(T("ឈប់ហើយ")); return;
+                    live.pause(); return;
                 }
                 startLive(slots, params, sync, -1);
             }
@@ -1445,7 +1432,7 @@ public class MainActivity extends Activity {
         row.addView(smallBtn(T("|| ឈប់"), T("ឈប់ចាក់"),
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
-                stopLive(); toast(T("ឈប់ហើយ"));
+                stopLive();
             }
         }), new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1453,8 +1440,6 @@ public class MainActivity extends Activity {
         ab.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 params.bypass = !ab.isChecked();
-                toast(ab.isChecked() ? T("បើក៖ ") + ab.getText()
-                        : T("បិទ៖ ") + ab.getText());
             }
         });
         row.addView(ab, new LinearLayout.LayoutParams(0,
@@ -1511,11 +1496,10 @@ public class MainActivity extends Activity {
             if (fromSec >= 0) live.seekSec(fromSec);
             live.play();
             startLivePolling();
-            toast(T("កំពុងចាក់សាក…"));
             return;
         }
         stopPlayer();
-        final ProgressDialog pd = showProgress(T("កំពុងធ្វើ…"));
+        final ProgressDialog pd = showProgress("");
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -1547,8 +1531,7 @@ public class MainActivity extends Activity {
                                 live.seekSec(params.loopStartSec);
                             live.play();
                             startLivePolling();
-                            toast(T("កំពុងចាក់សាក…"));
-                        }
+                                        }
                     });
                 } catch (final Throwable t) {
                     runOnUiThread(new Runnable() {
@@ -1562,82 +1545,15 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    /** Waveform display drawn from normalized peaks. */
-    static class WaveView extends View {
-        double[] peaks;
-        private final Paint paint = new Paint();
-        WaveView(android.content.Context ctx) {
-            super(ctx);
-            paint.setColor(CYAN);
-            setMinimumHeight(120);
-        }
-        void setPeaks(double[] p) { peaks = p; invalidate(); }
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            int w = getWidth(), h = getHeight();
-            paint.setColor(0xFF2A3A7A);
-            canvas.drawLine(0, h / 2f, w, h / 2f, paint);
-            if (peaks == null || peaks.length == 0) {
-                paint.setColor(MUTED);
-                paint.setTextSize(36);
-                canvas.drawText(Strings.t("រូបរលកសម្លេង (ចុចបង្ហាញ)"), 24, h / 2f - 16, paint);
-                return;
-            }
-            paint.setColor(CYAN);
-            float bw = (float) w / peaks.length;
-            for (int i = 0; i < peaks.length; i++) {
-                float amp = (float) Math.max(0.03, peaks[i]) * (h / 2f - 6);
-                canvas.drawRect(i * bw + 1, h / 2f - amp, (i + 1) * bw - 1, h / 2f + amp, paint);
-            }
-        }
-    }
-
-    private View waveformCard(final int slot) {
-        LinearLayout c = card(T("រូបរលកសម្លេង"));
-        waveView = new WaveView(this);
-        waveView.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(90)));
-        c.addView(waveView);
-        c.addView(actionButton(T("បង្ហាញរូបរលក"), T("កំពុងវិភាគរូបរលក"), new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                final Uri uri = fileAt(slot);
-                if (uri == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
-                final ProgressDialog pd = showProgress(T("កំពុងវិភាគរូបរលក…"));
-                new Thread(new Runnable() {
-                    @Override public void run() {
-                        String err = null;
-                        double[] peaks = null;
-                        try {
-                            AudioEngine.Pcm pcm = AudioEngine.decode(MainActivity.this, uri);
-                            peaks = AudioEngine.waveformPeaks(pcm, 64);
-                        } catch (Throwable t) { err = t.getMessage(); }
-                        final double[] p = peaks;
-                        final String e = err;
-                        runOnUiThread(new Runnable() {
-                            @Override public void run() {
-                                dismissProgress(pd);
-                                if (isFinishing() || isDestroyed()) return;
-                                if (e != null) toast(T("វិភាគមិនបាន៖ ") + e);
-                                else if (waveView != null) { waveView.setPeaks(p); toast(T("រូបរលករួចហើយ")); }
-                            }
-                        });
-                    }
-                }).start();
-            }
-        }));
-        return c;
-    }
-
     private ProgressDialog showProgress(String msg) {
-        ProgressDialog pd = new ProgressDialog(this);
-        pd.setMessage(msg);
-        pd.setCancelable(false);
-        if (!isFinishing() && !isDestroyed()) pd.show();
-        return pd;
+        // User request v1.16: never show a working panel.
+        return null;
     }
 
     private void dismissProgress(ProgressDialog pd) {
-        try { pd.dismiss(); } catch (Exception ignored) { }
+        if (pd != null) {
+            try { pd.dismiss(); } catch (Exception ignored) { }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2315,7 +2231,7 @@ public class MainActivity extends Activity {
             openTool(op, false);
             return;
         }
-        busy(T("កំពុងផ្ទុក Ads…"));
+        busy("");
         ads.showInterstitial(new AdsManager.Done() {
             @Override public void run() {
                 pendingOp = null;
@@ -2373,7 +2289,7 @@ public class MainActivity extends Activity {
 
         watchBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                busy(T("កំពុងផ្ទុក Ads…"));
+                busy("");
                 watchBtn.setEnabled(false);
                 watchBtn.setAlpha(0.45f);
                 statusText.setText(T("កំពុងផ្ទុក Ads…"));
@@ -2464,10 +2380,10 @@ public class MainActivity extends Activity {
             on.setTypeface(Typeface.DEFAULT_BOLD);
             col.addView(on);
         }
-        col.addView(actionButton(T("ទិញ PRO"), T("កំពុងភ្ជាប់ Google Play…"),
+        col.addView(actionButton(T("ទិញ PRO"), T("ទិញ PRO"),
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
-                busy(T("កំពុងភ្ជាប់ Google Play…"));
+                busy("");
                 ensureAdsAndBilling();
                 billingUserAction = true;
                 if (billing != null) billing.buy();
@@ -2475,9 +2391,9 @@ public class MainActivity extends Activity {
             }
         }));
         col.addView(actionButton(T("ស្តារ PRO ដែលបានទិញ (Restore)"),
-                T("កំពុងភ្ជាប់ Google Play…"), new View.OnClickListener() {
+                T("ទិញ PRO"), new View.OnClickListener() {
             @Override public void onClick(View v) {
-                busy(T("កំពុងភ្ជាប់ Google Play…"));
+                busy("");
                 ensureAdsAndBilling();
                 billingUserAction = true;
                 if (billing != null) billing.restore();
@@ -2626,7 +2542,7 @@ public class MainActivity extends Activity {
     /** Runs a job with named progress, then success/error dialog. */
     private void runJob(final String actionName, final Job job) {
         busy(actionName);
-        final ProgressDialog pd = showProgress(T("កំពុងធ្វើ ") + actionName + T("… សូមរង់ចាំ"));
+        final ProgressDialog pd = showProgress("");
         new Thread(new Runnable() {
             @Override public void run() {
                 List<File> made = null;
@@ -2702,7 +2618,6 @@ public class MainActivity extends Activity {
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "*/*", T("ជ្រើសឯកសារសម្លេង ឬវីដេអូ")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
-        col.addView(waveformCard(0));
 
         final double dur = fileAt(0) == null ? 60 : Math.max(1,
                 AudioEngine.probeDurationSec(this, fileAt(0)));
@@ -2788,7 +2703,6 @@ public class MainActivity extends Activity {
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "*/*", T("ជ្រើសឯកសារសម្លេង ឬវីដេអូ")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
-        col.addView(waveformCard(0));
 
         final double dur = fileAt(0) == null ? 60 : Math.max(1,
                 AudioEngine.probeDurationSec(this, fileAt(0)));
@@ -3111,7 +3025,6 @@ public class MainActivity extends Activity {
         LinearLayout c2 = card(T("បន្ថែម"));
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីលាយ"), true);
         c2.addView(normalize);
-        c2.addView(mutedLabel(T("ជ្រើសយ៉ាងតិច ២ បទ។ បទដែលមិនជ្រើស ឬ Mute នឹងមិនចូលក្នុងលទ្ធផលទេ។")));
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "multitrack");
@@ -3160,7 +3073,6 @@ public class MainActivity extends Activity {
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
-        col.addView(waveformCard(0));
 
         LinearLayout c2 = card(T("២. កម្រិតសម្លេង"));
         final SeekBar gainSb = slider(c2, T("បង្កើនដល់៖ %d%%"), 200, 50);
@@ -3174,11 +3086,11 @@ public class MainActivity extends Activity {
         c2.addView(normalize);
         infoText = mutedLabel(T("ចុច \"វិភាគកម្រិតសម្លេង\" ដើម្បីមើល Peak មុន/ក្រោយ។"));
         c2.addView(infoText);
-        c2.addView(actionButton(T("វិភាគកម្រិតសម្លេង"), T("កំពុងវិភាគកម្រិតសម្លេង"),
+        c2.addView(actionButton(T("វិភាគកម្រិតសម្លេង"), T("វិភាគកម្រិតសម្លេង"),
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
-                final ProgressDialog pd = showProgress(T("កំពុងវិភាគ…"));
+                final ProgressDialog pd = showProgress("");
                 new Thread(new Runnable() {
                     @Override public void run() {
                         String msg;
@@ -3258,7 +3170,6 @@ public class MainActivity extends Activity {
             }
         };
         c2.addView(normalize);
-        c2.addView(mutedLabel(T("ជ្រើសរក្សាទុកជា MP3 ឬ WAV នៅខាងក្រោម។ MP3 ពិត (192 kbps)។")));
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "audio-from-video");
@@ -3363,7 +3274,6 @@ public class MainActivity extends Activity {
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
-        col.addView(waveformCard(0));
 
         LinearLayout c2 = card(T("២. កម្រិតសម្អាត"));
         final RadioGroup strength = radioChoice(c2, new String[]{
@@ -3379,7 +3289,6 @@ public class MainActivity extends Activity {
                         Math.max(0, strength.getCheckedRadioButtonId() - 1))];
             }
         };
-        c2.addView(mutedLabel(T("ការសម្អាតមូលដ្ឋាន (high-pass + noise gate)៖ ជួយសម្លេងរំខានថេរ និងសម្លេងទាបក្នុងចន្លោះស្ងាត់ មិនមែន AI ដកសម្លេងរំខានពេញលេញទេ។")));
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "noise-clean");
@@ -3435,7 +3344,6 @@ public class MainActivity extends Activity {
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
-        col.addView(waveformCard(0));
 
         LinearLayout c2 = card(T("២. កែប្រេកង់ (-12 ដល់ +12 dB)"));
         final String[] bands = {T("60 Hz បាសជ្រៅ"), T("230 Hz បាស"), T("910 Hz កណ្តាល"),
@@ -3579,7 +3487,6 @@ public class MainActivity extends Activity {
                 if (!t.isEmpty() && applyTtsSettings(lang, pitch, speed)) {
                     tts.speak(t, TextToSpeech.QUEUE_FLUSH, null,
                             "pou-tts-preview");
-                    toast(T("កំពុងអាន…"));
                 }
             }
         };
@@ -3595,7 +3502,6 @@ public class MainActivity extends Activity {
                 if (t.isEmpty()) { toast(T("សរសេរអត្ថបទសិន")); return; }
                 if (!applyTtsSettings(lang, pitch, speed)) return;
                 tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "pou-tts-preview");
-                toast(T("កំពុងអាន…"));
             }
         }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         btns.addView(actionButton(T("|| ឈប់អាន"), T("ឈប់អាន"), new View.OnClickListener() {
@@ -3617,7 +3523,7 @@ public class MainActivity extends Activity {
                         outName(nameF, "text-to-audio", extFor(format)));
                 final File tmpWav = new File(outputsDir(),
                         "tts-tmp-" + stamp() + ".wav");
-                final ProgressDialog pd = showProgress(T("កំពុងធ្វើ Text to Audio… សូមរង់ចាំ"));
+                final ProgressDialog pd = showProgress("");
                 tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                     @Override public void onStart(String id) { }
                     @Override public void onDone(String id) {
@@ -3743,7 +3649,6 @@ public class MainActivity extends Activity {
         LinearLayout c3 = card(T("៣. ឯកសារសម្លេង (ចាក់ស្តាប់)"));
         c3.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
         c3.addView(liveRow(new int[]{0}, new LiveDsp.Params(), null));
-        c3.addView(mutedLabel(T("ចំណាំត្រង់ៗ៖ Android បំប្លែងបានតែសម្លេងនិយាយផ្ទាល់ចូលមីក្រូទេ មិនអាចអានឯកសារដោយផ្ទាល់បានទេ។ ចាក់ឯកសារស្តាប់ ហើយនិយាយតាម ឬប្រើមីក្រូខាងលើ។")));
         col.addView(c3);
 
         final EditText nameF = outputNameField(col, "speech-text");
@@ -3824,7 +3729,7 @@ public class MainActivity extends Activity {
         i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
         try {
             recognizer.startListening(i);
-            busy(T("កំពុងស្តាប់សម្លេង"));
+            busy("");
         } catch (Exception e) {
             toast(T("ចាប់ផ្តើមស្តាប់មិនបានទេ៖ ") + e.getMessage());
         }
@@ -3843,7 +3748,6 @@ public class MainActivity extends Activity {
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
-        col.addView(waveformCard(0));
 
         LinearLayout c2 = card(T("២. ជ្រើសសម្លេងថ្មី"));
         final RadioGroup effect = radioChoice(c2, new String[]{
@@ -3861,7 +3765,6 @@ public class MainActivity extends Activity {
         };
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីប្តូរ"), true);
         c2.addView(normalize);
-        c2.addView(mutedLabel(T("Deep/Chipmunk ប្តូរកម្ពស់សម្លេង (រយៈពេលនឹងខ្លី/វែងតាម)។ Robot/Echo/Reverb រក្សារយៈពេលប្រហែលដើម។")));
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "voice-changed");
@@ -4021,7 +3924,7 @@ public class MainActivity extends Activity {
             recPausedTotalMs = 0;
             recStartMs = System.currentTimeMillis();
             recHandler.post(recTicker);
-            toast(T("កំពុងថត… និយាយបានហើយ"));
+            
         } catch (Exception e) {
             toast(T("ចាប់ផ្តើមថតមិនបានទេ៖ ") + e.getMessage());
             if (recorder != null) { try { recorder.release(); } catch (Exception ignored) { } recorder = null; }
@@ -4085,7 +3988,6 @@ public class MainActivity extends Activity {
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "*/*", T("ជ្រើសឯកសារសម្លេង ឬវីដេអូ")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
-        col.addView(waveformCard(0));
 
         LinearLayout c2 = card(T("២. Preset ស្រាប់"));
         final RadioGroup preset = radioChoice(c2, new String[]{
@@ -4136,25 +4038,18 @@ public class MainActivity extends Activity {
 
         // AI Mastering card (v1.9): on-device analysis chooses settings.
         LinearLayout aiCard = card(T("AI Mastering — វិភាគ និងកំណត់ស្វ័យប្រវត្តិ"));
-        aiCard.addView(mutedLabel(T("AI វិភាគសម្លេងក្នុងទូរស័ព្ទផ្ទាល់ (មិនប្រើអ៊ីនធឺណិត) ហើយជ្រើស Preset និងការកំណត់ល្អបំផុតឱ្យ។ កែដោយខ្លួនឯងនៅខាងក្រោមបាន។")));
         final TextView aiResult = mutedLabel(T("ជ្រើសឯកសារ រួចចុច AI Mastering"));
         aiCard.addView(aiResult);
-        aiCard.addView(actionButton(T("AI Mastering ឥឡូវ"), T("AI កំពុងវិភាគសម្លេង"),
+        aiCard.addView(actionButton(T("AI Mastering ឥឡូវ"), T("AI Mastering ឥឡូវ"),
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
-                final ProgressDialog pd = showProgress(T("AI កំពុងវិភាគសម្លេង…"));
+                final ProgressDialog pd = showProgress("");
                 new Thread(new Runnable() {
                     @Override public void run() {
                         try {
                             AudioEngine.Pcm pcm = decodeSlot(0);
                             final AudioEngine.AiMaster a = AudioEngine.aiAnalyze(pcm);
-                            runOnUiThread(new Runnable() {
-                                @Override public void run() {
-                                    if (isFinishing() || isDestroyed()) return;
-                                    pd.setMessage(T("AI កំពុងអនុវត្តការកំណត់…"));
-                                }
-                            });
                             // Apply chosen settings to preset + sliders.
                             final String[] presetNames = {
                                     T("Loud — ខ្លាំងបំផុត"), T("Clear — ច្បាស់"),
@@ -4170,13 +4065,7 @@ public class MainActivity extends Activity {
                                     bassSb.setProgress((int) Math.round(a.bassDb + 12));
                                     trebSb.setProgress((int) Math.round(a.trebleDb + 12));
                                     normalize.setChecked(true);
-                                    aiResult.setText(String.format(Locale.US,
-                                            T("AI វិភាគរួច\nLoudness៖ %.1f dBFS  •  Peak៖ %.1f dBFS\nDynamic Range៖ %.1f dB\nBass %.0f%%  •  Mid %.0f%%  •  Treble %.0f%%\nទទឹង Stereo៖ %.2f\nAI ជ្រើស៖ %s\nគោលដៅ %.0f dB, Ceiling %.1f dB, Bass %+.1f, Treble %+.1f, Width %.0f%%\nរួចចុចរក្សាទុកជា MP3/WAV នៅខាងក្រោម។"),
-                                            a.loudnessDb, a.peakDb, a.dynamicRangeDb,
-                                            a.bassPct, a.midPct, a.treblePct,
-                                            a.stereoWidth, presetNames[a.preset],
-                                            a.targetDb, a.ceilingDb, a.bassDb,
-                                            a.trebleDb, a.width * 100));
+                                    aiResult.setText(T("AI Mastering រួចហើយ") + " • " + presetNames[a.preset]);
                                     toast(T("AI Mastering រួចហើយ"));
                                 }
                             });
@@ -4204,7 +4093,7 @@ public class MainActivity extends Activity {
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
-                final ProgressDialog pd = showProgress(T("កំពុងវិភាគសម្លេង… សូមរង់ចាំ"));
+                final ProgressDialog pd = showProgress("");
                 new Thread(new Runnable() {
                     @Override public void run() {
                         String msg;
@@ -4276,7 +4165,6 @@ public class MainActivity extends Activity {
                 T("48,000 Hz — វីដេអូ/អាជីព")}, 2);
         final RadioGroup chans = radioChoice(c2, new String[]{
                 T("Stereo — ២ ឆានែល"), T("Mono — ១ ឆានែល (តូចជាង)")}, 0);
-        c2.addView(mutedLabel(T("16-bit PCM WAV (RIFF) — គុណភាពពេញ មិនបង្ហាប់។")));
         final TextView estimate = mutedLabel("");
         c2.addView(estimate);
         Runnable updateEstimate = new Runnable() {

@@ -286,28 +286,6 @@ public class TestMain {
                 && Arrays.equals(AudioEngine.noiseClean(new Pcm(rate, 1, d), -1.0).data,
                         weakClean.data));
 
-        // --- v1.2: waveformPeaks ---
-        double[] peaks = AudioEngine.waveformPeaks(s, 10);
-        boolean peaksInRange = peaks.length == 10;
-        for (double p : peaks) peaksInRange &= (p >= 0.0 && p <= 1.0);
-        check("waveformPeaks length/range", peaksInRange);
-        double[] flatPeaks = AudioEngine.waveformPeaks(constPcm(8000, 1, 1.0, 16384), 8);
-        check("waveformPeaks constant ~0.5", Math.abs(flatPeaks[0] - 0.5) < 0.001
-                && Math.abs(flatPeaks[7] - 0.5) < 0.001);
-        double[] silentPeaks = AudioEngine.waveformPeaks(constPcm(8000, 1, 1.0, 0), 4);
-        check("waveformPeaks silence = 0", silentPeaks[0] == 0 && silentPeaks[3] == 0);
-        short[] halfLoud = new short[8000];
-        Arrays.fill(halfLoud, 4000, 8000, (short) 32767);
-        double[] halfPeaks = AudioEngine.waveformPeaks(new Pcm(8000, 1, halfLoud), 4);
-        check("waveformPeaks locates loud half", halfPeaks[0] == 0 && halfPeaks[1] == 0
-                && halfPeaks[2] > 0.99 && halfPeaks[3] > 0.99);
-        check("waveformPeaks buckets clamped 1..512",
-                AudioEngine.waveformPeaks(s, 0).length == 1
-                && AudioEngine.waveformPeaks(s, 9999).length == 512);
-        check("waveformPeaks empty = zeros",
-                AudioEngine.waveformPeaks(empty, 5).length == 5
-                && AudioEngine.waveformPeaks(empty, 5)[4] == 0);
-
         // --- v1.2: immutability of new ops ---
         Pcm orig2 = tone(44100, 2, 1.0, 8000);
         short[] copy2 = Arrays.copyOf(orig2.data, orig2.data.length);
@@ -317,7 +295,6 @@ public class TestMain {
         AudioEngine.mixDelayed(orig2, orig2, 1, 1, 0.2);
         AudioEngine.mixMany(new Pcm[]{orig2, orig2}, new double[]{1, 1});
         AudioEngine.splitEqual(orig2, 3);
-        AudioEngine.waveformPeaks(orig2, 16);
         check("v1.2 inputs not mutated", Arrays.equals(copy2, orig2.data));
 
         // --- effects: equalizer ---

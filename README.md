@@ -38,7 +38,7 @@ on Lyly's Vivo Y21.
 
 ## v1.2 dedicated screens (2026-12-17)
 Every home button opens its own full screen with additional sub-functions:
-Trim (waveform, start/end sliders + numeric, fade in/out, normalize),
+Trim (start/end sliders + numeric, fade in/out, normalize),
 Split (split point or equal 2/3/4 parts), Merge (file list add/remove/
 reorder, crossfade, total duration), Mix (per-track volume, track-2 delay),
 Insert (position + volume + fade), Multi-track (4 tracks, volume + mute),

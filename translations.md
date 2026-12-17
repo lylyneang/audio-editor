@@ -146,8 +146,6 @@
 | កំពុងមើល Ads… សូមរង់ចាំ %d វិនាទី | Watching ad… please wait %d seconds | Menonton iklan… tunggu %d detik | 观看广告中… 请等 %d 秒 | Đang xem quảng cáo… chờ %d giây | กำลังดูโฆษณา… รอ %d วินาที | Watching ad… please wait %d seconds | 광고 시청 중… %d초 기다려 주세요 | 広告視聴中… %d 秒お待ちください | Publicité en cours… attendez %d secondes |
 | កំពុងរៀបចំម៉ាស៊ីនអានអត្ថបទ… | Preparing text-to-speech engine… | Menyiapkan mesin text-to-speech… | 正在准备文本转语音引擎… | Đang chuẩn bị bộ đọc văn bản… | กำลังเตรียมเครื่องอ่านข้อความ… | Preparing text-to-speech engine… | 텍스트 음성 변환 엔진 준비 중… | テキスト読み上げエンジンを準備中… | Préparation du moteur de synthèse vocale… |
 | កំពុងវិភាគកម្រិតសម្លេង | Analyzing volume level | Menganalisis level volume | 分析音量水平 | Phân tích mức âm lượng | วิเคราะห์ระดับเสียง | Analyzing volume level | 볼륨 레벨 분석 | 音量レベルを分析 | Analyse du niveau de volume |
-| កំពុងវិភាគរូបរលក | Analyzing waveform | Menganalisis gelombang | 分析波形 | Phân tích dạng sóng | วิเคราะห์รูปคลื่น | Analyzing waveform | 파형 분석 | 波形を分析 | Analyse de la forme d'onde |
-| កំពុងវិភាគរូបរលក… | Analyzing waveform… | Menganalisis gelombang… | 分析波形… | Phân tích dạng sóng… | วิเคราะห์รูปคลื่น… | Analyzing waveform… | 파형 분석 중… | 波形を分析中… | Analyse de la forme d'onde… |
 | កំពុងវិភាគសម្លេង… សូមរង់ចាំ | Analyzing audio… please wait | Menganalisis audio… tunggu | 分析音频中… 请稍等 | Đang phân tích âm thanh… chờ | กำลังวิเคราะห์เสียง… รอ | Analyzing audio… please wait | 오디오 분석 중… 기다려 주세요 | 音声を分析中… お待ちください | Analyse audio… attendez |
 | កំពុងវិភាគ… | Analyzing… | Menganalisis… | 分析中… | Đang phân tích… | กำลังวิเคราะห์… | Analyzing… | 분석 중… | 分析中… | Analyse… |
 | កំពុងស្តាប់សម្លេង | Listening to audio | Mendengarkan audio | 正在听音频 | Đang nghe âm thanh | กำลังฟังเสียง | Listening to audio | 오디오 듣는 중 | 音声を聞いています | Écoute de l'audio |
@@ -298,7 +296,6 @@
 | បង្កើនដល់៖ %d%% | Boost to: %d%% | Naikkan ke: %d%% | 提升至：%d%% | Tăng lên: %d%% | เพิ่มเป็น: %d%% | Boost to: %d%% | 증폭: %d%% | 増幅：%d%% | Augmenter à : %d%% |
 | បង្កើនសម្លេង | Boost volume | Naikkan volume | 提升音量 | Tăng âm lượng | เพิ่มเสียง | Boost volume | 볼륨 증폭 | 音量を上げる | Augmenter le volume |
 | បង្ហាញពាក្យសម្ងាត់ | Show password | Tampilkan kata sandi | 显示密码 | Hiện mật khẩu | แสดงรหัสผ่าน | Show password | 비밀번호 표시 | パスワードを表示 | Afficher le mot de passe |
-| បង្ហាញរូបរលក | Show waveform | Tampilkan bentuk gelombang | 显示波形 | Hiển thị dạng sóng | แสดงรูปคลื่น | Show waveform | 파형 표시 | 波形を表示 | Afficher la forme d'onde |
 | បញ្ចប់៖ %d (x0.1 វិនាទី) | End: %d (x0.1 sec) | Akhir: %d (x0.1 detik) | 结束：%d（x0.1 秒） | Kết thúc: %d (x0.1 giây) | สิ้นสุด: %d (x0.1 วินาที) | End: %d (x0.1 sec) | 종료: %d (x0.1초) | 終了：%d（x0.1秒） | Fin : %d (x0.1 s) |
 | បញ្ចូល | Insert | Sisipkan | 插入 | Chèn | แทรก | Insert | 삽입 | 挿入 | Insérer |
 | បញ្ចូល និងរក្សាទុក | Insert and save | Sisipkan dan simpan | 插入并保存 | Chèn và lưu | แทรกและบันทึก | Insert and save | 삽입하여 저장 | 挿入して保存 | Insérer et enregistrer |
@@ -450,9 +447,6 @@
 | រយៈពេលសរុបប្រហែល៖  | Approx. total duration:  | Perkiraan total durasi:  | 总时长约：  | Tổng thời lượng khoảng:  | ระยะเวลารวมโดยประมาณ:  | Approx. total duration:  | 총 길이 약:  | 合計時間（約）：  | Durée totale approx. :  |
 | រយៈពេល៖  | Duration:  | Durasi:  | 时长：  | Thời lượng:  | ระยะเวลา:  | Duration:  | 길이:  | 時間：  | Durée :  |
 | រូបភាព | Image | Gambar | 图片 | Hình ảnh | รูปภาพ | Image | 이미지 | 画像 | Image |
-| រូបរលករួចហើយ | Waveform ready | Bentuk gelombang siap | 波形已就绪 | Dạng sóng đã sẵn sàng | รูปคลื่นพร้อม | Waveform ready | 파형 준비 완료 | 波形の準備完了 | Forme d'onde prête |
-| រូបរលកសម្លេង | Audio waveform | Bentuk gelombang audio | 音频波形 | Dạng sóng âm thanh | รูปคลื่นเสียง | Audio waveform | 오디오 파형 | 音声波形 | Forme d'onde audio |
-| រូបរលកសម្លេង (ចុចបង្ហាញ) | Audio waveform (tap to show) | Bentuk gelombang audio (ketuk untuk menampilkan) | 音频波形（点按显示） | Dạng sóng âm thanh (chạm để hiển thị) | รูปคลื่นเสียง (แตะเพื่อแสดง) | Audio waveform (tap to show) | 오디오 파형 (탭하여 표시) | 音声波形（タップして表示） | Forme d'onde audio (toucher pour afficher) |
 | រួចហើយ និយាយបន្ថែមបានទៀត។ | Done You can speak more. | Selesai Anda bisa berbicara lagi. | 完成 可以继续说话。 | Xong Bạn có thể nói thêm. | เสร็จแล้ว พูดต่อได้อีก | Done You can speak more. | 완료 더 말할 수 있습니다. | 完了 さらに話せます。 | Terminé Vous pouvez parler davantage. |
 | រួចហើយ! ឯកសារនៅក្នុង Outputs៖<br> | Done! File in Outputs:<br> | Selesai! File di Outputs:<br> | 完成！文件在 Outputs：<br> | Xong! Tệp trong Outputs:<br> | เสร็จแล้ว! ไฟล์อยู่ใน Outputs:<br> | Done! File in Outputs:<br> | 완료! 파일이 Outputs에 있습니다:<br> | 完了！ファイルは Outputs にあります：<br> | Terminé ! Fichier dans Outputs :<br> |
 | រួចហើយ! ឯកសារនៅក្នុង Outputs៖<br>•  | Done! File in Outputs:<br>•  | Selesai! File di Outputs:<br>•  | 完成！文件在 Outputs：<br>•  | Xong! Tệp trong Outputs:<br>•  | เสร็จแล้ว! ไฟล์อยู่ใน Outputs:<br>•  | Done! File in Outputs:<br>•  | 완료! 파일이 Outputs에 있습니다:<br>•  | 完了！ファイルは Outputs にあります：<br>•  | Terminé ! Fichier dans Outputs :<br>•  |

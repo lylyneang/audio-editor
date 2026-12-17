@@ -1,9 +1,9 @@
 package com.lyly.audioeditor;
 
 /**
- * AdMob / Play Billing configuration (v1.15 TEST build).
+ * AdMob / Play Billing configuration (v1.16 TEST build).
  *
- * v1.15 phone-test build uses Google TEST IDs below (safe to tap,
+ * v1.16 phone-test build uses Google TEST IDs below (safe to tap,
  * no earnings) because Lyly chose test ads first.
  * RELEASE: restore Lyly's REAL IDs (kept here, also in git history):
  *   App          ca-app-pub-4152645272793712~6059970174
@@ -16,7 +16,7 @@ package com.lyly.audioeditor;
 public final class AdsConfig {
     private AdsConfig() { }
 
-    // Google TEST AdMob IDs (v1.15 test build)
+    // Google TEST AdMob IDs (v1.16 test build)
     public static final String ADMOB_APP_ID =
             "ca-app-pub-3940256099942544~3347511713";
     public static final String BANNER_UNIT_ID =
