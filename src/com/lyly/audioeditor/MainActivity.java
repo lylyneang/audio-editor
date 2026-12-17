@@ -791,7 +791,7 @@ public class MainActivity extends Activity {
         }));
         col.addView(tileRow(new View[]{
                 tile("WAV", "Convert to WAV", T("ប្តូរទៅ WAV"), 0xFF0E5A3A, 0xFF123A5A, OP_WAV, true),
-                tile("AI", "AI Mastering", T("សម្លេងចុងក្រោយដោយ AI"), 0xFF6B3A1B, 0xFF4A2A5A, OP_MASTER, true),
+                tile("SM", "Sound Mastering", T("កែសម្លេងចុងក្រោយ"), 0xFF6B3A1B, 0xFF4A2A5A, OP_MASTER, true),
                 spacer(),
         }));
         col.addView(sectionTitle(T("Creative  •  ច្នៃប្រឌិត")));
@@ -2359,7 +2359,7 @@ public class MainActivity extends Activity {
                 + T("• Noise Remover — ដកសម្លេងរំខានមូលដ្ឋាន\n")
                 + T("• Text to Audio — អត្ថបទទៅសម្លេង\n")
                 + T("• Speech to Text — សម្លេងទៅអត្ថបទ\n")
-                + T("• AI Mastering — សម្លេងចុងក្រោយដោយ AI\n")
+                + T("• Sound Mastering\n")
                 + T("• Convert to WAV — ប្តូរទៅ WAV\n")
                 + T("• Equalizer — កែតាមប្រេកង់\n")
                 + T("• Voice Changer — ប្តូរសម្លេង\n")
@@ -2457,7 +2457,7 @@ public class MainActivity extends Activity {
         if (OP_VOICE.equals(op)) return T("Voice Changer ប្តូរសម្លេង");
         if (OP_REC.equals(op)) return T("Recorder ថតសម្លេង");
         if (OP_WAV.equals(op)) return T("Convert to WAV ប្តូរទៅ WAV");
-        if (OP_MASTER.equals(op)) return T("AI Mastering សម្លេងចុងក្រោយដោយ AI");
+        if (OP_MASTER.equals(op)) return "Sound Mastering";
         return "Audio Editor";
     }
 
@@ -2567,6 +2567,9 @@ public class MainActivity extends Activity {
                                     .setPositiveButton(T("យល់ហើយ"), null)
                                     .show();
                         } else {
+                            // Done -> listen immediately.
+                            if (done != null && !done.isEmpty())
+                                playPreview(SimpleFileProvider.uriFor(done.get(0)), 0);
                             StringBuilder sb = new StringBuilder(T("រួចហើយ! ឯកសារនៅក្នុង Outputs៖\n"));
                             if (done != null) for (File f : done) sb.append("• ").append(f.getName()).append("\n");
                             new AlertDialog.Builder(MainActivity.this)
@@ -2609,7 +2612,7 @@ public class MainActivity extends Activity {
     private void buildTrimScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -2674,6 +2677,8 @@ public class MainActivity extends Activity {
                 final double fadeSec = fadeSb.getProgress() / 10.0;
                 final boolean fi = fadeIn.isChecked(), fo = fadeOut.isChecked();
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "trim", extFor(format));
                 runJob(T("Trim កាត់ខ្លី"), new Job() {
                     @Override public List<File> run() throws Exception {
@@ -2694,7 +2699,7 @@ public class MainActivity extends Activity {
     private void buildSplitScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -2771,7 +2776,7 @@ public class MainActivity extends Activity {
     private void buildMergeScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -2857,6 +2862,8 @@ public class MainActivity extends Activity {
                 for (Uri u : files) if (u != null) chosen.add(u);
                 final double xf = xfade.getProgress() / 10.0;
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "merge", extFor(format));
                 runJob(T("Merge ភ្ជាប់គ្នា"), new Job() {
                     @Override public List<File> run() throws Exception {
@@ -2879,7 +2886,7 @@ public class MainActivity extends Activity {
     private void buildMixScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -2917,6 +2924,8 @@ public class MainActivity extends Activity {
                 final double v2 = vol2.getProgress() / 100.0;
                 final double d = delay.getProgress() / 10.0;
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "mix", extFor(format));
                 runJob(T("Mix លាយសម្លេង"), new Job() {
                     @Override public List<File> run() throws Exception {
@@ -2936,7 +2945,7 @@ public class MainActivity extends Activity {
     private void buildInsertScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -2993,7 +3002,7 @@ public class MainActivity extends Activity {
     private void buildMultiScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -3040,6 +3049,8 @@ public class MainActivity extends Activity {
                 }
                 if (slots.size() < 2) { toast(T("ជ្រើសយ៉ាងតិច ២ បទ (មិន Mute) សិន")); return; }
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "multitrack", extFor(format));
                 runJob("Multi-track Edit", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3064,7 +3075,7 @@ public class MainActivity extends Activity {
     private void buildVolumeScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -3124,6 +3135,8 @@ public class MainActivity extends Activity {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
                 final double factor = (100 + gainSb.getProgress()) / 100.0;
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "volume", extFor(format));
                 runJob("Volume Booster", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3143,7 +3156,7 @@ public class MainActivity extends Activity {
     private void buildV2Mp3Screen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -3180,6 +3193,8 @@ public class MainActivity extends Activity {
                 final double end = endSb.getProgress() / 10.0;
                 if (end <= start) { toast(T("ពេលបញ្ចប់ ត្រូវធំជាងពេលចាប់ផ្តើម")); return; }
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "audio-from-video", extFor(format));
                 runJob("Video to MP3", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3264,7 +3279,7 @@ public class MainActivity extends Activity {
     private void buildNoiseScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -3298,6 +3313,8 @@ public class MainActivity extends Activity {
                 double[] levels = {0.25, 0.5, 0.85};
                 final double s = levels[Math.min(2, strength.getCheckedRadioButtonId() - 1)];
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "noise-clean", extFor(format));
                 runJob("Noise Remover", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3334,7 +3351,7 @@ public class MainActivity extends Activity {
     private void buildEqScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -3387,6 +3404,8 @@ public class MainActivity extends Activity {
                 final double[] gains = new double[5];
                 for (int i = 0; i < 5; i++) gains[i] = eq[i].getProgress() - 12;
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "equalizer", extFor(format));
                 runJob("Equalizer", new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3738,7 +3757,7 @@ public class MainActivity extends Activity {
     private void buildVoiceScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -3773,6 +3792,8 @@ public class MainActivity extends Activity {
                 final int fx = effect.getCheckedRadioButtonId() - 1;
                 final double s = strength.getProgress() / 100.0;
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "voice-changed", extFor(format));
                 runJob(T("Voice Changer ប្តូរសម្លេង"), new Job() {
                     @Override public List<File> run() throws Exception {
@@ -3977,7 +3998,7 @@ public class MainActivity extends Activity {
     private void buildMasteringScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
-        Runnable liveSyncRun = new Runnable() {
+        final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
                 if (syncBox[0] != null) syncBox[0].run();
             }
@@ -3988,22 +4009,24 @@ public class MainActivity extends Activity {
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
 
-        LinearLayout c2 = card(T("២. Preset ស្រាប់"));
+        LinearLayout c2 = card("Preset");
         final RadioGroup preset = radioChoice(c2, new String[]{
                 "Loud", "Clear",
                 "Warm", "Punchy"}, 0);
 
-        LinearLayout c3 = card(T("៣. កែដោយខ្លួនឯង"));
+        LinearLayout c3 = card("EQ / Comp / Limiter");
         // loudness slider: progress 0..18 -> target -24+progress dB
-        final SeekBar loudSb = slider(c3, T("កម្រិតសម្លេងគោលដៅ៖ %d (ដក ២៤ = dB)"), 18, 10);
+        final SeekBar loudSb = slider(c3, "Loudness: %d", 18, 10);
         // ceiling: 0..6 -> -progress dB
-        final SeekBar ceilSb = slider(c3, T("Limiter Ceiling៖ -%d dB"), 6, 1);
+        final SeekBar ceilSb = slider(c3, "Limiter: -%d dB", 6, 1);
         // width: 0..200 -> /100
-        final SeekBar widthSb = slider(c3, T("ទទឹង Stereo៖ %d%%"), 200, 100);
+        final SeekBar widthSb = slider(c3, "Width: %d%%", 200, 100);
         // bass/treble: 0..24 -> -12..+12
-        final SeekBar bassSb = slider(c3, T("បាស Bass៖ %d (ដក ១២ = dB)"), 24, 12);
-        final SeekBar trebSb = slider(c3, T("ខ្ពស់ Treble៖ %d (ដក ១២ = dB)"), 24, 12);
-        final CheckBox normalize = toggle(T("Normalize — កែសម្លេងឱ្យស្មើកម្រិត"), true);
+        final SeekBar bassSb = slider(c3, "Bass: %d", 24, 12);
+        final SeekBar trebSb = slider(c3, "Treble: %d", 24, 12);
+        final SeekBar compSb = slider(c3, "Comp: %d%%", 100, 50);
+        final SeekBar deEssSb = slider(c3, "De-esser: %d%%", 100, 30);
+        final CheckBox normalize = toggle("Normalize", true);
         c3.addView(normalize);
         syncBox[0] = new Runnable() {
             @Override public void run() {
@@ -4012,33 +4035,35 @@ public class MainActivity extends Activity {
                 lp.masterWidth = widthSb.getProgress() / 100.0;
                 lp.masterCeilingDb = -ceilSb.getProgress();
                 lp.masterGainDb = (-24 + loudSb.getProgress()) + 14;
+                lp.masterComp = compSb.getProgress() / 100.0;
+                lp.masterDeEss = deEssSb.getProgress() / 100.0;
             }
         };
-        c3.addView(actionButton(T("ប្រើ Preset ទៅលើ Slider"), T("អនុវត្ត Preset Mastering"),
+        c3.addView(actionButton("Preset", "Preset",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 int p = preset.getCheckedRadioButtonId();
                 if (p == 1) { // Loud
                     loudSb.setProgress(14); ceilSb.setProgress(1);
-                    widthSb.setProgress(110); bassSb.setProgress(15); trebSb.setProgress(14);
+                    widthSb.setProgress(110); bassSb.setProgress(15); trebSb.setProgress(14); compSb.setProgress(70); deEssSb.setProgress(30);
                 } else if (p == 2) { // Clear
                     loudSb.setProgress(10); ceilSb.setProgress(1);
-                    widthSb.setProgress(100); bassSb.setProgress(11); trebSb.setProgress(16);
+                    widthSb.setProgress(100); bassSb.setProgress(11); trebSb.setProgress(16); compSb.setProgress(40); deEssSb.setProgress(50);
                 } else if (p == 3) { // Warm
                     loudSb.setProgress(8); ceilSb.setProgress(2);
-                    widthSb.setProgress(90); bassSb.setProgress(16); trebSb.setProgress(10);
+                    widthSb.setProgress(90); bassSb.setProgress(16); trebSb.setProgress(10); compSb.setProgress(35); deEssSb.setProgress(20);
                 } else { // Punchy
                     loudSb.setProgress(12); ceilSb.setProgress(1);
-                    widthSb.setProgress(120); bassSb.setProgress(18); trebSb.setProgress(13);
+                    widthSb.setProgress(120); bassSb.setProgress(18); trebSb.setProgress(13); compSb.setProgress(65); deEssSb.setProgress(35);
                 }
             }
         }));
 
-        // AI Mastering card (v1.9): on-device analysis chooses settings.
-        LinearLayout aiCard = card(T("AI Mastering — វិភាគ និងកំណត់ស្វ័យប្រវត្តិ"));
-        final TextView aiResult = mutedLabel(T("ជ្រើសឯកសារ រួចចុច AI Mastering"));
+        // Auto card: on-device analysis chooses settings, then plays.
+        LinearLayout aiCard = card("Auto");
+        final TextView aiResult = mutedLabel("");
         aiCard.addView(aiResult);
-        aiCard.addView(actionButton(T("AI Mastering ឥឡូវ"), T("AI Mastering ឥឡូវ"),
+        aiCard.addView(actionButton("Sound Mastering", "Sound Mastering",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
@@ -4063,8 +4088,12 @@ public class MainActivity extends Activity {
                                     bassSb.setProgress((int) Math.round(a.bassDb + 12));
                                     trebSb.setProgress((int) Math.round(a.trebleDb + 12));
                                     normalize.setChecked(true);
-                                    aiResult.setText(T("AI Mastering រួចហើយ") + " • " + presetNames[a.preset]);
-                                    toast(T("AI Mastering រួចហើយ"));
+                                    compSb.setProgress((int) Math.round(a.comp * 100));
+                                    deEssSb.setProgress((int) Math.round(a.deEss * 100));
+                                    aiResult.setText(presetNames[a.preset]);
+                                    // Done -> listen immediately.
+                                    if (liveSyncRun != null) liveSyncRun.run();
+                                    startLive(new int[]{0}, lp, liveSyncRun, -1);
                                 }
                             });
                         } catch (final Throwable t) {
@@ -4084,10 +4113,10 @@ public class MainActivity extends Activity {
         col.addView(c2);
         col.addView(c3);
 
-        LinearLayout c4 = card(T("៤. វិភាគសម្លេង"));
-        final TextView analysis = mutedLabel(T("ជ្រើសឯកសារ រួចចុចវិភាគ"));
+        LinearLayout c4 = card("Peak / Loudness");
+        final TextView analysis = mutedLabel("");
         c4.addView(analysis);
-        c4.addView(actionButton(T("វិភាគ Peak / Loudness"), T("វិភាគសម្លេង Mastering"),
+        c4.addView(actionButton("Peak / Loudness", "Peak / Loudness",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
@@ -4129,11 +4158,14 @@ public class MainActivity extends Activity {
                 final double bass = bassSb.getProgress() - 12;
                 final double treb = trebSb.getProgress() - 12;
                 final boolean norm = normalize.isChecked();
+                final double comp = compSb.getProgress() / 100.0;
+                final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "mastered", extFor(format));
-                runJob(T("AI Mastering សម្លេងចុងក្រោយដោយ AI"), new Job() {
+                runJob("Sound Mastering", new Job() {
                     @Override public List<File> run() throws Exception {
-                        AudioEngine.Pcm pcm = AudioEngine.mastering(
-                                decodeSlot(0), bass, treb, width, target, ceil);
+                        AudioEngine.Pcm pcm = AudioEngine.soundMastering(
+                                decodeSlot(0), bass, treb, width, target, ceil,
+                                comp, deEss);
                         if (norm) pcm = AudioEngine.normalize(pcm,
                                 Math.pow(10.0, ceil / 20.0));
                         File f = new File(outputsDir(), out);

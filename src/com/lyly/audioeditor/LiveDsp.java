@@ -30,6 +30,8 @@ public final class LiveDsp {
         public volatile double masterWidth = 1.0;
         public volatile double masterCeilingDb = -1.0;
         public volatile double masterGainDb;     // loudness approx gain
+        public volatile double masterComp = 0.5;   // compressor 0..1
+        public volatile double masterDeEss = 0.3;  // de-esser 0..1
         public volatile double loopStartSec = -1, loopEndSec = -1; // trim loop
         // Multi-track live mix (Mix / Multi / Insert / Merge)
         public volatile double[] trackGain = new double[]{1,1,1,1,1,1,1,1};
@@ -78,6 +80,7 @@ public final class LiveDsp {
         private double[][][] combBuf; private int[][] combPos;
         private double[][][] apBuf; private int[][] apPos;
         private double smoothGain = 1.0;
+        private double[] deLp; private double deEnv, compEnvDb = -120;
 
         public Engine(int sampleRate, int channels) {
             this.rate = sampleRate > 0 ? sampleRate : 44100;
@@ -87,6 +90,7 @@ public final class LiveDsp {
             hpPrevIn = new double[this.channels];
             hpPrevOut = new double[this.channels];
             gateEnv = new double[this.channels];
+            deLp = new double[this.channels];
             echoBuf = new double[this.channels][this.rate]; // 1 s
             int[] combLens = {1557, 1617, 1491, 1422};
             combBuf = new double[this.channels][4][];
@@ -248,6 +252,42 @@ public final class LiveDsp {
                         double mid = (v[0] + v[1]) / 2, side = (v[0] - v[1]) / 2;
                         side *= clamp(p.masterWidth, 0, 2);
                         v[0] = mid + side; v[1] = mid - side;
+                    }
+                    // De-esser: dynamic HF (>5 kHz) reduction.
+                    double de = clamp(p.masterDeEss, 0, 1);
+                    if (de > 0) {
+                        double aLp = 1 - Math.exp(-2 * Math.PI * 5000.0 / rate);
+                        double hfPeak = 0; double[] hf = new double[channels];
+                        for (int c = 0; c < channels; c++) {
+                            deLp[c] += aLp * (v[c] - deLp[c]);
+                            hf[c] = v[c] - deLp[c];
+                            hfPeak = Math.max(hfPeak, Math.abs(hf[c]));
+                        }
+                        double coef = hfPeak > deEnv ? 0.9 : 0.999;
+                        deEnv = coef * deEnv + (1 - coef) * hfPeak;
+                        double thresh = 32768.0 * Math.pow(10, -18.0 / 20.0);
+                        double red = deEnv > thresh
+                                ? Math.max(0.25, 1 - de * 0.75 * (1 - thresh / deEnv))
+                                : 1.0;
+                        for (int c = 0; c < channels; c++)
+                            v[c] -= hf[c] * (1 - red);
+                    }
+                    // Compressor: threshold -18 dB, ratio 1..4.
+                    double compA = clamp(p.masterComp, 0, 1);
+                    if (compA > 0) {
+                        double peak = 0;
+                        for (int c = 0; c < channels; c++)
+                            peak = Math.max(peak, Math.abs(v[c]));
+                        double peakDb = peak <= 0 ? -120
+                                : 20 * Math.log10(peak / 32768.0);
+                        double coef = peakDb > compEnvDb ? 0.97 : 0.9995;
+                        compEnvDb = coef * compEnvDb + (1 - coef) * peakDb;
+                        if (compEnvDb > -18.0) {
+                            double ratio = 1 + 3 * compA;
+                            double grDb = -(compEnvDb + 18.0) * (1 - 1 / ratio);
+                            double g = Math.pow(10, grDb / 20.0);
+                            for (int c = 0; c < channels; c++) v[c] *= g;
+                        }
                     }
                 }
                 for (int c = 0; c < channels; c++) {

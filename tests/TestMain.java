@@ -661,6 +661,24 @@ public class TestMain {
         for (int i = 0; i < sb.length; i++) if (dry[i] != wet[i]) diff = true;
         check("live preset switch mid-playback", diff);
 
+        // v1.16 Sound Mastering: comp + de-esser + ceiling
+        AudioEngine.Pcm sm = AudioEngine.soundMastering(
+                toneFreq(44100,2,1.0,20000,8000), 2, 2, 1.1, -14, -1, 0.8, 0.8);
+        check("sound mastering ceiling", AudioEngine.peakDbfs(sm) <= -0.9);
+        check("sound mastering length", sm.data.length == 88200);
+        AudioEngine.AiMaster ai2 = AudioEngine.aiAnalyze(tone(44100,2,1.0,800));
+        check("auto comp/deess range", ai2.comp >= 0 && ai2.comp <= 1
+                && ai2.deEss >= 0 && ai2.deEss <= 1);
+        LiveDsp.Params cp = new LiveDsp.Params();
+        cp.masterOn = true; cp.masterComp = 1.0; cp.masterDeEss = 0.8;
+        LiveDsp.Engine ce = new LiveDsp.Engine(44100, 1);
+        short[] cb = new short[44100];
+        for (int i = 0; i < cb.length; i++)
+            cb[i] = (short)(28000*Math.sin(2*Math.PI*8000*i/44100.0));
+        for (int k = 0; k < 10; k++) ce.process(cb, 4096, cp);
+        int cPeak = 0; for (short v : cb) cPeak = Math.max(cPeak, Math.abs(v));
+        check("live comp+deess tames HF", cPeak < 28000);
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

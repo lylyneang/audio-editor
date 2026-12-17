@@ -1490,6 +1490,7 @@ public class AudioEngine {
         public double bassPct, midPct, treblePct, stereoWidth;
         public int preset; // 0 Loud, 1 Clear, 2 Warm, 3 Punchy
         public double targetDb, ceilingDb, width, bassDb, trebleDb;
+        public double comp, deEss; // 0..1
     }
 
     /**
@@ -1552,6 +1553,8 @@ public class AudioEngine {
         else if (a.stereoWidth < 0.25) a.width = 1.3;
         else if (a.stereoWidth > 0.85) a.width = 0.9;
         else a.width = 1.1;
+        a.comp = dynamic ? 0.75 : quiet ? 0.55 : 0.45;
+        a.deEss = harsh ? 0.7 : 0.3;
         return a;
     }
 
@@ -1567,6 +1570,45 @@ public class AudioEngine {
     public static Pcm mastering(Pcm in, double bassDb, double trebleDb,
                                 double width, double loudnessTargetDb,
                                 double ceilingDb) {
+        return soundMastering(in, bassDb, trebleDb, width,
+                loudnessTargetDb, ceilingDb, 0.5, 0.3);
+    }
+
+    /**
+     * Sound Mastering chain (v1.16): high-pass 30 Hz -> 5-band EQ
+     * -> de-esser (dynamic HF above ~5 kHz) -> stereo width ->
+     * compressor (threshold/ratio envelope, comp 0..1) ->
+     * loudness toward target (LUFS approx, default -14) ->
+     * limiter ceiling. Never clips above ceiling.
+     */
+    public static Pcm soundMastering(Pcm in, double bassDb, double trebleDb,
+                                double width, double loudnessTargetDb,
+                                double ceilingDb, double comp, double deEss) {
+        checkPcm(in);
+        if (in.data.length == 0) return copyPcm(in);
+        int ch0 = Math.max(1, in.channels);
+        double sr0 = Math.max(8000, in.sampleRate);
+        // High-pass 30 Hz (rumble removal), one-pole per channel.
+        double hpA = 1.0 / (1.0 + 2.0 * Math.PI * 30.0 / sr0);
+        short[] hp = new short[in.data.length];
+        double[] prevIn = new double[ch0], prevOut = new double[ch0];
+        for (int i = 0; i < in.data.length; i++) {
+            int c = i % ch0;
+            double x = in.data[i];
+            double y = hpA * (prevOut[c] + x - prevIn[c]);
+            prevIn[c] = x; prevOut[c] = y;
+            hp[i] = clampShort(Math.round(y));
+        }
+        Pcm cleaned = new Pcm(in.sampleRate, in.channels, hp);
+        Pcm eq = masteringCore(cleaned, bassDb, trebleDb, width,
+                loudnessTargetDb, ceilingDb, comp, deEss);
+        return eq;
+    }
+
+    private static Pcm masteringCore(Pcm in, double bassDb, double trebleDb,
+                                double width, double loudnessTargetDb,
+                                double ceilingDb, double compAmt,
+                                double deEssAmt) {
         checkPcm(in);
         double bass = clampDb(bassDb), treb = clampDb(trebleDb);
         double w = Double.isNaN(width) ? 1.0 : Math.max(0.0, Math.min(2.0, width));
@@ -1593,7 +1635,71 @@ public class AudioEngine {
         }
         p = new Pcm(p.sampleRate, ch, data);
 
-        // 3) Compression: gain toward loudness target, soft knee.
+        // 2b) De-esser: dynamic reduction of HF above ~5 kHz.
+        double de = Double.isNaN(deEssAmt) ? 0
+                : Math.max(0, Math.min(1, deEssAmt));
+        if (de > 0) {
+            double sr = Math.max(8000, p.sampleRate);
+            double aLp = 1 - Math.exp(-2 * Math.PI * 5000.0 / sr);
+            double[] lp = new double[ch];
+            double env = 0;
+            double atk = Math.exp(-1.0 / Math.max(1, sr * 0.001));
+            double rel = Math.exp(-1.0 / Math.max(1, sr * 0.08));
+            short[] outD = new short[p.data.length];
+            int fr = p.data.length / ch;
+            for (int f = 0; f < fr; f++) {
+                double hfPeak = 0;
+                double[] hf = new double[ch];
+                for (int c = 0; c < ch; c++) {
+                    double x = p.data[f * ch + c];
+                    lp[c] += aLp * (x - lp[c]);
+                    hf[c] = x - lp[c];
+                    hfPeak = Math.max(hfPeak, Math.abs(hf[c]));
+                }
+                env = hfPeak > env ? atk * env + (1 - atk) * hfPeak
+                        : rel * env + (1 - rel) * hfPeak;
+                double thresh = 32768.0 * Math.pow(10, -18.0 / 20.0);
+                double red = env > thresh
+                        ? Math.max(0.25, 1 - de * 0.75 * (1 - thresh / env))
+                        : 1.0;
+                for (int c = 0; c < ch; c++)
+                    outD[f * ch + c] = clampShort(Math.round(
+                            p.data[f * ch + c] - hf[c] * (1 - red)));
+            }
+            p = new Pcm(p.sampleRate, ch, outD);
+        }
+
+        // 2c) Compressor: threshold -18 dB, ratio 1..4 by compAmt.
+        double compA = Double.isNaN(compAmt) ? 0
+                : Math.max(0, Math.min(1, compAmt));
+        if (compA > 0) {
+            double sr = Math.max(8000, p.sampleRate);
+            double ratio = 1 + 3 * compA;
+            double threshDb = -18.0;
+            double envDb = -120;
+            double atkC = Math.exp(-1.0 / Math.max(1, sr * 0.003));
+            double relC = Math.exp(-1.0 / Math.max(1, sr * 0.15));
+            short[] outC = new short[p.data.length];
+            int fr = p.data.length / ch;
+            for (int f = 0; f < fr; f++) {
+                double peak = 0;
+                for (int c = 0; c < ch; c++)
+                    peak = Math.max(peak, Math.abs(p.data[f * ch + c]));
+                double peakDb = peak <= 0 ? -120
+                        : 20 * Math.log10(peak / 32768.0);
+                double coef = peakDb > envDb ? atkC : relC;
+                envDb = coef * envDb + (1 - coef) * peakDb;
+                double grDb = envDb > threshDb
+                        ? -(envDb - threshDb) * (1 - 1 / ratio) : 0;
+                double g = Math.pow(10, grDb / 20.0);
+                for (int c = 0; c < ch; c++)
+                    outC[f * ch + c] = clampShort(Math.round(
+                            p.data[f * ch + c] * g));
+            }
+            p = new Pcm(p.sampleRate, ch, outC);
+        }
+
+        // 3) Loudness toward target (LUFS approx) + soft knee.
         double rms = rmsDbfs(p);
         if (rms > -119.0) {
             double wantDb = target - rms;
