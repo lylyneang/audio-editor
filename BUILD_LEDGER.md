@@ -338,3 +338,27 @@ Verified locally: aapt2 package/versionCode18/versionName
 1.17/targetSdk36/compileSdk36, apksigner cert identical to
 v1.16, native libmp3enc.so arm64 present. NOT phone-tested
 — install once and check on the phone (see handoff list).
+| 2026-12-19 | AudioEditor-v1.18-code19-20261219.apk | 6532813 | ce190d42d6e052745adf75eccb45f39d71d3da4840677dfe3310b5769978ceec | com.lyly.audioeditor | 1.18 (code 19) | Same keystore/cert as v1.12+ (5b7ae69e...8bc32b) — installs over v1.17, no uninstall |
+
+v1.18 (urgent bug: Lyly «បើកមិនចេញ កន្លែងការងារ» — work
+screens would not open on Vivo Y21): root cause was the
+free-plan interstitial gate latching forever when show()
+neither presented the ad nor fired dismiss/fail (guard
+interstitialShowing/pendingOp cleared only in the ad
+callback; goHome cleared only pendingOp). Fix fail-open:
+onAdShowed callback + 4s watchdog, onResume recovery,
+stale-guard recovery on next tap, goHome/Outputs clear both
+fields, generation-guarded idempotent finisher, try/catch
+around ad show (interstitial + rewarded) and ads/billing
+init, openTool safety net with toast, frequency cap burned
+only on actual presentation, loaded interstitial discarded
+after 50 min. TEST AdMob IDs, PRO = no ads only.
+Regression tests +7 gate/watchdog/resume/string; JVM tests
+369/369 local + CI. GitHub Actions run 50510421691 success,
+commit 1746879d. Verified: aapt2 package/versionCode19/
+versionName1.18/targetSdk36, apksigner cert identical to
+v1.17, dex contains watchdog/recovery strings + test IDs,
+real IDs absent, libmp3enc.so arm64 present. AAB beside
+APK: AudioEditor-v1.18-code19-20261219.aab, 6218908 bytes,
+sha256 0d782e082d64434f83cd5b2da3fa4158f06bf0c41f048422e74376e5fb523ddc.
+NOT phone-tested — Lyly to confirm tiles open on Vivo Y21.
