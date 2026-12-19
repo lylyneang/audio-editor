@@ -384,3 +384,27 @@ sha256 a9fd264a3a2e310b3a4ec84ed56fb8ffccefdb483b0f8181be8d21f1fec3eab3.
 Verified dex: test IDs present, real IDs absent, Ads count
 + Watch Ads 5 text present, libmp3enc.so arm64, manifest
 1.19/com.lyly.audioeditor. NOT phone-tested.
+| 2026-12-20 | AudioEditor-v1.20-code21-20261220.apk | 6532813 | a0b39923e897618ecc1b54128287c74b84d7471ec530b034a853ed844b0acaf0 | com.lyly.audioeditor | 1.20 (code 21) | Same keystore/cert as v1.12+ — installs over v1.19, no uninstall |
+
+v1.20 (Lyly: work screens still would not open; banner
+blocking the app; no internet = PRO features closed,
+only non-PRO open; offline tell ads immediately, do not
+wait): ads/billing/UMP consent initialise ONCE per
+process (v1.17 retried consent on every home/resume);
+no ads work on tile-tap path; banner fixed 320x50 in a
+clipped 50dp slot, collapsed until loaded, waits for
+internet in background, never overlays/blocks tiles;
+tile children non-clickable; openTool builds screen
+before swapping views, error type shown in toast;
+version "v1.20" shown under title. Offline: PRO tiles
+dimmed, tap shows "ត្រូវការ Internet" (10 languages) and
+does not open (everyone incl. paid PRO); non-PRO tiles
+open offline; Save/Watch Ads offline tell immediately,
+no ad load/wait, Free does not save. TEST AdMob IDs.
+NEW CI job: API 30 emulator (Vivo Y21 Android 11)
+UiAutomator real tile tap -> work screen, PASS run
+50519703271 (build + tile-tap-test success), commit
+07c6c9bd. AAB beside APK 6224147 bytes sha256
+d8a6bfedfec05f5562c3c50c84a930f90d9b315262dd3647f48605662e04c723.
+Verified dex: v1.20 + Internet-required text + test IDs,
+real IDs absent, libmp3enc.so arm64. NOT yet phone-tested.
