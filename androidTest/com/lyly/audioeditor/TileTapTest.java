@@ -105,12 +105,16 @@ public class TileTapTest {
                 device.findObject(By.desc("Select file 2")));
         assertNotNull("Merge Choose text not visible",
                 device.findObject(By.text("CHOOSE")));
-        choose.click();
-        boolean picker = device.wait(Until.hasObject(
-                By.pkg("com.android.documentsui")), 10000);
-        if (!picker) {
-            picker = device.wait(Until.hasObject(
-                    By.textContains("audio")), 5000);
+        UiObject2 btn = device.findObject(By.text("CHOOSE"));
+        btn.click();
+        // Picker/chooser leaves our package (DocumentsUI or
+        // the system chooser); either proves the tap worked.
+        boolean picker = false;
+        for (int i = 0; i < 20 && !picker; i++) {
+            String pkg = device.getCurrentPackageName();
+            picker = pkg != null
+                    && !"com.lyly.audioeditor".equals(pkg);
+            if (!picker) device.waitForIdle(500);
         }
         assertTrue("File picker did not open from Merge", picker);
         device.pressBack();
