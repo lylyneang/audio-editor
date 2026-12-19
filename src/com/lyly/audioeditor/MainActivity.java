@@ -789,7 +789,7 @@ public class MainActivity extends Activity {
     /** Banner only in-app for Free users: never over auth. */
     private void updateBannerVisibility() {
         if (bannerView == null) return;
-        boolean show = shellVisible
+        boolean show = shellVisible && hasInternet()
                 && gateState() == Account.GATE_ENTER && !isPro();
         bannerView.setVisibility(show ? View.VISIBLE : View.GONE);
         if (!show && ads != null) ads.detachBanner();
@@ -1222,6 +1222,7 @@ public class MainActivity extends Activity {
 
     private void ensureAdsAndBillingInner() {
         if (gateState() != Account.GATE_ENTER) return;
+        if (!hasInternet()) return; // retry when online
         if (adsBillingStarted) {
             // Already initialised once: only re-attach banner.
             if (ads != null && bannerContainer != null && !isPro()) {
@@ -4385,6 +4386,12 @@ public class MainActivity extends Activity {
      * error.
      */
     private void saveWithAd(final Runnable save) {
+        // Lyly: no internet -> tell immediately, do not run
+        // or wait for ads. Free does not save; PRO direct.
+        if (!isPro() && !hasInternet()) {
+            toast(T("ត្រូវការ Internet"));
+            return;
+        }
         // Stale-guard recovery first: an old pending save
         // whose ad never presented must not latch this save.
         if (ProLogic.tileGateDecision(
@@ -4628,6 +4635,11 @@ public class MainActivity extends Activity {
         watchBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy("");
+                if (!hasInternet()) {
+                    statusText.setText(T("ត្រូវការ Internet"));
+                    toast(T("ត្រូវការ Internet"));
+                    return;
+                }
                 watchBtn.setEnabled(false);
                 watchBtn.setAlpha(0.45f);
                 statusText.setText(T("កំពុងផ្ទុក Ads…"));
