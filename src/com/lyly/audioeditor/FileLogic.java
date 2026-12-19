@@ -257,8 +257,9 @@ public final class FileLogic {
     /** Percent inside a phase mapped to [startPct, endPct]. */
     public static int savePhasePercent(int startPct, int endPct,
                                        long done, long total) {
-        int inner = savePercent(done, total);
-        if (inner < 0) return SAVE_PROGRESS_INDETERMINATE;
+        if (total <= 0) return SAVE_PROGRESS_INDETERMINATE;
+        long d = done < 0 ? 0 : Math.min(done, total);
+        int inner = (int) (d * 100L / total); // 0..100 in phase
         int start = Math.max(0, Math.min(99, startPct));
         int end = Math.max(start, Math.min(99, endPct));
         return Math.min(99, start + (end - start) * inner / 100);
