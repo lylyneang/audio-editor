@@ -656,6 +656,15 @@ public class TestMain {
                 && ProLogic.saveAdWaitExpired(nowC,
                         nowC + ProLogic.SAVE_AD_MAX_WAIT_MS)
                 && !ProLogic.saveAdWaitExpired(0, nowC + 999999));
+        check("v119 save needs 3 ads in a row",
+                ProLogic.SAVE_ADS_REQUIRED == 3
+                && !ProLogic.saveAdsComplete(0)
+                && !ProLogic.saveAdsComplete(2)
+                && ProLogic.saveAdsComplete(3)
+                && ProLogic.saveAdCurrent(0) == 1
+                && ProLogic.saveAdCurrent(1) == 2
+                && ProLogic.saveAdCurrent(2) == 3
+                && ProLogic.saveAdCurrent(3) == 3);
         check("v119 save double tap behind ad dropped",
                 ProLogic.saveAdDecision(false, true, true, true)
                         == ProLogic.SAVE_AD_DROP_DOUBLE_TAP);

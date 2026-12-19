@@ -139,7 +139,7 @@ public final class ProLogic {
 
     /**
      * Save tap decision. PRO saves directly (no ads only).
-     * Free + ad ready + consent allows: show ONE interstitial,
+     * Free + ad ready + consent allows: show 3 interstitials in a row,
      * save on close. Ad not ready yet (slow internet): WAIT
      * for it to load (Lyly: «រង់ចាំ ads សិន»), up to
      * SAVE_AD_MAX_WAIT_MS, then error and tap Save again —
@@ -155,7 +155,22 @@ public final class ProLogic {
         return SAVE_AD_SHOW;
     }
 
-    /** Max time a Save tap waits for the ad to load. */
+    /** Interstitials in a row before a Free save (Lyly v1.19:
+     * «ត្រូវមើល ads 3 ជាប់គ្នា ទើបអាចរក្សាទុកបាន»). */
+    public static final int SAVE_ADS_REQUIRED = 3;
+
+    /** Save only after all required save ads were watched. */
+    public static boolean saveAdsComplete(int watched) {
+        return watched >= SAVE_ADS_REQUIRED;
+    }
+
+    /** 1-based number of the save ad now loading/showing. */
+    public static int saveAdCurrent(int watched) {
+        return Math.min(Math.max(watched, 0) + 1,
+                SAVE_ADS_REQUIRED);
+    }
+
+    /** Max time a Save tap waits for one ad to load. */
     public static final long SAVE_AD_MAX_WAIT_MS = 30000L;
 
     /** Waiting for the save ad has timed out (no save). */

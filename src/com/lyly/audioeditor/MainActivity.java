@@ -260,6 +260,7 @@ public class MainActivity extends Activity {
     private String saveWaitButtonText;
     private Runnable saveAdPoll;
     private long saveAdWaitSinceMs;
+    private int saveAdsWatched; // of ProLogic.SAVE_ADS_REQUIRED
     private boolean shellVisible; // banner never over auth
     private String langReturnOp; // screen to return to after language
     private final Handler proHandler = new Handler(Looper.getMainLooper());
@@ -978,8 +979,8 @@ public class MainActivity extends Activity {
                             && interstitialShowing
                             && !isFinishing() && !isDestroyed()) {
                         Log.d("AudioEditorAds",
-                                "resume recovery: ad done, save");
-                        finishPendingInterstitial(gen, true);
+                                "resume recovery: ad done, count it");
+                        saveAdClosed(gen);
                     }
                 }
             }, 600);
@@ -4178,6 +4179,7 @@ public class MainActivity extends Activity {
     private void cancelPendingInterstitial() {
         interstitialGen++;
         pendingSave = null;
+        saveAdsWatched = 0;
         saveAdWaitSinceMs = 0;
         if (saveAdPoll != null) {
             interstitialHandler.removeCallbacks(saveAdPoll);
@@ -4213,7 +4215,9 @@ public class MainActivity extends Activity {
     /** Waiting state on the small Save button itself (no panel). */
     private void setSaveButtonWaiting() {
         if (saveWaitButton == null) return;
-        saveWaitButton.setText(T("កំពុងផ្ទុក Ads…"));
+        saveWaitButton.setText(String.format(Locale.US, "Ads %d/%d",
+                ProLogic.saveAdCurrent(saveAdsWatched),
+                ProLogic.SAVE_ADS_REQUIRED));
         saveWaitButton.setEnabled(false);
         saveWaitButton.setAlpha(0.6f);
     }
@@ -4264,13 +4268,15 @@ public class MainActivity extends Activity {
 
     /**
      * v1.19 save gate (Lyly): work first, small Save button;
-     * when finishing, Free users watch ONE interstitial to
-     * the end/close first, then saving proceeds automatically.
+     * when finishing, Free users watch 3 interstitials in
+     * a row to the end/close first (Lyly: «ត្រូវមើល ads 3
+     * ជាប់គ្នា ទើបអាចរក្សាទុកបាន»), then saving proceeds
+     * automatically.
      * PRO saves immediately (PRO = no ads only). Lyly
      * correction «រង់ចាំ ads សិន»: Free waits for the ad to
      * load/show and finish before saving — no fail-open
      * save on slow internet. Max wait SAVE_AD_MAX_WAIT_MS
-     * (30s) with «កំពុងផ្ទុក Ads…» on the small Save button
+     * (30s per ad) with Ads 1/3..3/3 on the small Save button
      * itself (no working panel); then a short error and the
      * user taps Save again. Free never saves without the ad.
      * Validation already happened before runJob/TTS start,
@@ -4297,6 +4303,7 @@ public class MainActivity extends Activity {
             return;
         }
         pendingSave = save;
+        saveAdsWatched = 0;
         if (decision == ProLogic.SAVE_AD_WAIT_LOAD) {
             waitForSaveAd();
             return;
@@ -4304,13 +4311,14 @@ public class MainActivity extends Activity {
         showSaveAd();
     }
 
-    /** Wait (max 30s) for the interstitial to load, then show. */
-    private void waitForSaveAd() {
+    /** Wait (max 30s per ad) for the interstitial, then show. */
+    private void waitForSaveAd() { waitForSaveAd(++interstitialGen); }
+
+    private void waitForSaveAd(final int gen) {
         interstitialShowing = true;
         interstitialShown = false;
         interstitialSinceMs = System.currentTimeMillis();
         saveAdWaitSinceMs = interstitialSinceMs;
-        final int gen = ++interstitialGen;
         setSaveButtonWaiting();
         preloadSaveAd();
         saveAdPoll = new Runnable() {
@@ -4374,15 +4382,36 @@ public class MainActivity extends Activity {
             }
         }, new AdsManager.Done() {
             @Override public void run() {
-                // Ad watched to the end and closed: now save,
-                // automatically. Failed to show: no save.
-                if (interstitialShown) {
-                    finishPendingInterstitial(gen, true);
-                } else {
+                // One ad watched to the end and closed. After
+                // the 3rd, save automatically; before that,
+                // load/show the next ad in a row. Failed to
+                // show: no save.
+                if (!interstitialShown) {
                     failPendingSave(gen);
+                    return;
                 }
+                saveAdClosed(gen);
             }
         });
+    }
+
+    /** One save ad finished: next in a row, or save after 3rd. */
+    private void saveAdClosed(int gen) {
+        if (gen != interstitialGen || pendingSave == null) return;
+        saveAdsWatched++;
+        if (ProLogic.saveAdsComplete(saveAdsWatched)) {
+            finishPendingInterstitial(gen, true);
+            return;
+        }
+        interstitialShown = false;
+        setSaveButtonWaiting();
+        ensureAdsAndBilling();
+        if (ads != null && ads.canRequestAds()
+                && ads.interstitialReady()) {
+            showSaveAd(gen);
+        } else {
+            waitForSaveAd(gen);
+        }
     }
 
     /**
