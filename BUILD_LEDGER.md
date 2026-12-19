@@ -362,3 +362,25 @@ real IDs absent, libmp3enc.so arm64 present. AAB beside
 APK: AudioEditor-v1.18-code19-20261219.aab, 6218908 bytes,
 sha256 0d782e082d64434f83cd5b2da3fa4158f06bf0c41f048422e74376e5fb523ddc.
 NOT phone-tested — Lyly to confirm tiles open on Vivo Y21.
+| 2026-12-20 | AudioEditor-v1.19-code20-20261219.apk | 6532813 | 21536c52d1e4d2e66d952241bf5756241dc404850f013e94a1c0564e21d2a6a7 | com.lyly.audioeditor | 1.19 (code 20) | Same keystore/cert as v1.12+ (5b7ae69e...8bc32b) — installs over v1.18, no uninstall |
+
+v1.19 (Lyly batch): work screens open immediately (no ad
+before entry, slow internet never blocks work); small Save
+buttons (MP3/WAV); Free save waits for ads first — PRO
+features (Multi-track, Split, Volume Booster, MP3 to Video,
+Noise Remover, Convert to WAV, Sound Mastering, Text to
+Audio, Speech to Text, Voice Changer; small PRO badge)
+watch 3 interstitials in a row, non-PRO features 1; wait
+max 30s per ad with Ads 1/3..3/3 on the Save button, then
+short error + tap Save again, never save early; PRO (paid
+or 24h) saves immediately. Watch Ads raised 3 -> 5 rewarded
+= PRO 24h, text x10 languages. Every output copied +
+verified to public Music/Movies/Download AudioEditor
+(MediaStore, retry, short error on failure, Outputs
+backfill, share guard). TEST AdMob IDs. GitHub Actions run
+50515623967 success, commit c855fa45. AAB beside APK:
+AudioEditor-v1.19-code20-20261219.aab, 6222658 bytes,
+sha256 a9fd264a3a2e310b3a4ec84ed56fb8ffccefdb483b0f8181be8d21f1fec3eab3.
+Verified dex: test IDs present, real IDs absent, Ads count
++ Watch Ads 5 text present, libmp3enc.so arm64, manifest
+1.19/com.lyly.audioeditor. NOT phone-tested.
