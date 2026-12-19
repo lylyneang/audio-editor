@@ -43,6 +43,9 @@ public class TileTapTest {
                 .putBoolean("acct_logged_in", true)
                 .putBoolean("sec_warn_shown", true)
                 .putBoolean("sec_cert_warn_shown", true)
+                .putString("server_linked", "test@example.com")
+                .putLong("server_prompt_ms",
+                        System.currentTimeMillis())
                 .putInt("app_language", 1) // English labels
                 .commit();
         device = UiDevice.getInstance(
