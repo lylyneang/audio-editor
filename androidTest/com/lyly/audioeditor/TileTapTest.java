@@ -245,8 +245,18 @@ public class TileTapTest {
         assertNotNull("Exit button missing on saved panel", exit);
         exit.click();
         device.waitForIdle(1000);
-        boolean home = device.wait(
-                Until.findObject(By.desc("Trim")), 10000) != null;
+        boolean home = false;
+        for (int i = 0; i < 8 && !home; i++) {
+            home = device.findObject(By.desc("Trim")) != null;
+            if (!home) {
+                // Home keeps its scroll position: scroll up.
+                device.swipe(device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() / 4,
+                        device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() * 3 / 4, 20);
+                device.waitForIdle(800);
+            }
+        }
         assertTrue("Exit did not leave to home", home);
     }
 }
