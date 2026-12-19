@@ -246,6 +246,9 @@ public class MainActivity extends Activity {
     // (v1.17+) can put an invisible consent activity over the
     // home screen on old Play Services, eating every touch.
     private boolean adsBillingStarted;
+    // v1.20 (Lyly): no internet = PRO features closed,
+    // only non-PRO features open (everyone, incl. paid PRO).
+    private final List<View> premiumTiles = new ArrayList<View>();
     private FrameLayout bannerContainer;
     private String proPrice; // formatted price from Play only
     private TextView proPriceView; // open PRO dialog price line
@@ -891,6 +894,7 @@ public class MainActivity extends Activity {
         if (toolView != null) { content.removeView(toolView); toolView = null; }
         createView.setVisibility(View.VISIBLE);
         outputsView.setVisibility(View.GONE);
+        refreshPremiumTiles();
         navCreate.setTextColor(CYAN);
         navOutputs.setTextColor(0xFF8A93B8);
     }
@@ -992,6 +996,7 @@ public class MainActivity extends Activity {
             }, 600);
         }
         pausedWhileInterstitial = false;
+        refreshPremiumTiles();
         if (ads != null) ads.bannerResume();
         if (live != null) startLivePolling();
         updateProBadge();
@@ -1438,6 +1443,38 @@ public class MainActivity extends Activity {
 
     private View spacer() { return new View(this); }
 
+    /** True when a network is connected (Wi-Fi/mobile). */
+    private boolean hasInternet() {
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.net.Network n = cm.getActiveNetwork();
+                if (n == null) return false;
+                android.net.NetworkCapabilities c =
+                        cm.getNetworkCapabilities(n);
+                return c != null && (c.hasTransport(
+                        android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                        || c.hasTransport(
+                        android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                        || c.hasTransport(
+                        android.net.NetworkCapabilities.TRANSPORT_ETHERNET));
+            }
+            android.net.NetworkInfo info = cm.getActiveNetworkInfo();
+            return info != null && info.isConnected();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Dim PRO tiles while offline so the lock is visible. */
+    private void refreshPremiumTiles() {
+        float a = hasInternet() ? 1f : 0.45f;
+        for (View t : premiumTiles) t.setAlpha(a);
+    }
+
     private View tile(String icon, String name, String khmer, int c1, int c2,
                       final String op, boolean premium) {
         // PRO feature (Lyly red-checked): small PRO badge.
@@ -1526,11 +1563,18 @@ public class MainActivity extends Activity {
             proLp.setMargins(0, dp(6), dp(6), 0);
             frame.addView(pro, proLp);
         }
+        if (premium) premiumTiles.add(frame);
         frame.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(final View v) {
+                if (premium && !hasInternet()) {
+                    // Clear message, never silent nothing.
+                    toast(T("គ្មាន Internet — មុខងារ PRO បិទ"));
+                    refreshPremiumTiles();
+                    return;
+                }
                 v.setAlpha(0.55f);
                 v.postDelayed(new Runnable() {
-                    @Override public void run() { v.setAlpha(1f); }
+                    @Override public void run() { v.setAlpha(1f); refreshPremiumTiles(); }
                 }, 350);
                 busy(T("បើកផ្ទាំង ") + opName(op));
                 // v1.19 (Lyly): work screen first, immediately.
