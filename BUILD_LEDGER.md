@@ -408,3 +408,16 @@ UiAutomator real tile tap -> work screen, PASS run
 d8a6bfedfec05f5562c3c50c84a930f90d9b315262dd3647f48605662e04c723.
 Verified dex: v1.20 + Internet-required text + test IDs,
 real IDs absent, libmp3enc.so arm64. NOT yet phone-tested.
+| 2026-12-20 | AudioEditor-v1.21-code22-20261220.apk | 6532813 | (see release) | com.lyly.audioeditor | 1.21 (code 22) | Same keystore/cert as v1.12+ — installs over v1.20, no uninstall |
+
+v1.21 (Lyly: Merge cannot select songs): ROOT CAUSE —
+Merge pick button shipped with EMPTY text and transparent
+background (invisible 48dp blank beside each file row), so
+there was no visible way to pick. Mix/Insert/Multi-track
+use fileSlotRow with visible Choose-file buttons (OK).
+Fix: visible bordered "ជ្រើស/Choose" button (10 languages)
+plus the file-name row itself is tappable. Emulator API 30
+test extended: scroll Merge tile into view, tap, two pick
+buttons visible, tap CHOOSE, system picker opens — PASS
+run 50528610332 (build + tile-tap-test success), commit
+923bd448. TEST AdMob IDs. NOT yet phone-tested.
