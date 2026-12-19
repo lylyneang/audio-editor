@@ -79,12 +79,26 @@ public class TileTapTest {
         UiObject2 tile = device.wait(
                 Until.findObject(By.desc("Merge")), 20000);
         assertNotNull("Merge tile not found on home", tile);
+        // Merge tile can sit below the fold: scroll it fully
+        // into view before tapping (off-screen centre tap
+        // silently does nothing).
+        for (int i = 0; i < 5; i++) {
+            android.graphics.Rect b = tile.getVisibleBounds();
+            if (b.top >= 0 && b.bottom <= device.getDisplayHeight()) break;
+            device.swipe(device.getDisplayWidth() / 2,
+                    device.getDisplayHeight() * 3 / 4,
+                    device.getDisplayWidth() / 2,
+                    device.getDisplayHeight() / 4, 20);
+            device.waitForIdle(1000);
+            tile = device.findObject(By.desc("Merge"));
+            assertNotNull("Merge tile lost while scrolling", tile);
+        }
         tile.click();
         // v1.21 regression: Merge pick buttons shipped with
         // empty text (invisible). Two visible Choose buttons
         // must exist, and tapping one must open the picker.
         UiObject2 choose = device.wait(
-                Until.findObject(By.text("Choose")), 10000);
+                Until.findObject(By.desc("Select file 1")), 10000);
         assertNotNull("Merge Choose button not visible", choose);
         List<UiObject2> all = device.findObjects(By.text("Choose"));
         assertTrue("Expected 2 Merge Choose buttons, got "
