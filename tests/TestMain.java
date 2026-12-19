@@ -598,6 +598,39 @@ public class TestMain {
                 nowC - ProLogic.INTERSTITIAL_MIN_GAP_MS, nowC));
         check("C47 interstitial never for pro/showing", !ProLogic.interstitialAllowed(true, false, 0, nowC)
                 && !ProLogic.interstitialAllowed(false, true, 0, nowC));
+        // v1.18 regression: lost interstitial callback must never
+        // latch the tiles (work screens would not open on Vivo).
+        check("v118 gate no guard proceeds",
+                ProLogic.tileGateDecision(false, 0, nowC)
+                        == ProLogic.GATE_PROCEED);
+        check("v118 gate fresh guard drops double tap",
+                ProLogic.tileGateDecision(true, nowC, nowC + 500)
+                        == ProLogic.GATE_DROP_DOUBLE_TAP);
+        check("v118 gate stale guard recovers",
+                ProLogic.tileGateDecision(true, nowC,
+                        nowC + ProLogic.INTERSTITIAL_SHOW_WATCHDOG_MS)
+                        == ProLogic.GATE_RECOVER_STALE);
+        check("v118 gate unknown-age guard recovers",
+                ProLogic.tileGateDecision(true, 0, nowC)
+                        == ProLogic.GATE_RECOVER_STALE);
+        check("v118 watchdog due only when never shown",
+                ProLogic.interstitialWatchdogDue(true, false, nowC,
+                        nowC + ProLogic.INTERSTITIAL_SHOW_WATCHDOG_MS)
+                && !ProLogic.interstitialWatchdogDue(true, true, nowC,
+                        nowC + 999999)
+                && !ProLogic.interstitialWatchdogDue(false, false,
+                        nowC, nowC + 999999)
+                && !ProLogic.interstitialWatchdogDue(true, false,
+                        nowC, nowC + 1000));
+        check("v118 resume recovery only after pause",
+                ProLogic.resumeRecoveryDue(true, true)
+                && !ProLogic.resumeRecoveryDue(true, false)
+                && !ProLogic.resumeRecoveryDue(false, true));
+        check("v118 open-failed string x10",
+                Strings.translationsOf(
+                        "បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត") != null
+                && Strings.translationsOf(
+                        "បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត").length == 8);
         check("C50 throttle free failures", ProLogic.lockoutMs(ProLogic.FREE_FAILURES) == 0
                 && ProLogic.lockRemainingSec(ProLogic.FREE_FAILURES, nowC, nowC) == 0);
         check("C50 throttle lockout grows capped", ProLogic.lockoutMs(5) == 30000

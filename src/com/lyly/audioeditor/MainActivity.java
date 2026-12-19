@@ -38,6 +38,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.provider.OpenableColumns;
 import android.speech.RecognitionListener;
+import android.util.Log;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
@@ -245,6 +246,16 @@ public class MainActivity extends Activity {
     private TextView proPriceView; // open PRO dialog price line
     private String pendingOp; // feature waiting behind the Free-plan ad
     private boolean interstitialShowing; // double-tap race guard
+    // v1.18 fail-open gate: a lost ad callback must never latch
+    // the tiles. Generation makes late callbacks no-ops; the
+    // watchdog/resume recovery opens the pending tool anyway.
+    private long interstitialSinceMs;
+    private boolean interstitialShown;
+    private boolean pausedWhileInterstitial;
+    private int interstitialGen;
+    private final Handler interstitialHandler =
+            new Handler(Looper.getMainLooper());
+    private Runnable interstitialWatchdog;
     private boolean shellVisible; // banner never over auth
     private String langReturnOp; // screen to return to after language
     private final Handler proHandler = new Handler(Looper.getMainLooper());
@@ -858,7 +869,7 @@ public class MainActivity extends Activity {
 
     private void goHome() {
         leaveMicTools(null);
-        pendingOp = null;
+        cancelPendingInterstitial();
         setShellVisible(true);
         ensureAdsAndBilling();
         langFromAuth = false;
@@ -875,6 +886,7 @@ public class MainActivity extends Activity {
 
     private void showOutputs() {
         leaveMicTools(null);
+        cancelPendingInterstitial();
         setShellVisible(true);
         captureToolState();
         pausePlayer();
@@ -929,6 +941,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (interstitialShowing) pausedWhileInterstitial = true;
         if (ads != null) ads.bannerPause();
         // Picker / ad / home: pause only. Position and settings
         // are kept; the user taps Play to continue.
@@ -948,6 +961,26 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // v1.18: resumed while an interstitial was pending =>
+        // no fullscreen ad covers us any more. Give the dismiss
+        // callback a short grace, then open the pending tool
+        // anyway so a lost callback cannot latch the tiles.
+        if (ProLogic.resumeRecoveryDue(interstitialShowing,
+                pausedWhileInterstitial)) {
+            final int gen = interstitialGen;
+            interstitialHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (gen == interstitialGen
+                            && interstitialShowing
+                            && !isFinishing() && !isDestroyed()) {
+                        Log.d("AudioEditorAds",
+                                "resume recovery opens pending tool");
+                        finishPendingInterstitial(gen, true);
+                    }
+                }
+            }, 600);
+        }
+        pausedWhileInterstitial = false;
         if (ads != null) ads.bannerResume();
         if (live != null) startLivePolling();
         updateProBadge();
@@ -1163,6 +1196,15 @@ public class MainActivity extends Activity {
      * re-queried so cancel/refund ends subscription PRO.
      */
     private void ensureAdsAndBilling() {
+        try {
+            ensureAdsAndBillingInner();
+        } catch (Throwable t) {
+            // Ads/billing trouble must never block the app.
+            Log.d("AudioEditorAds", "ads/billing init failed: " + t);
+        }
+    }
+
+    private void ensureAdsAndBillingInner() {
         if (gateState() != Account.GATE_ENTER) return;
         if (ads == null) ads = new AdsManager(this);
         if (bannerContainer != null && !isPro()) {
@@ -1445,11 +1487,18 @@ public class MainActivity extends Activity {
                     @Override public void run() { v.setAlpha(1f); }
                 }, 350);
                 busy(T("បើកផ្ទាំង ") + opName(op));
-                if (isPro()) {
-                    openTool(op, false);
-                } else {
-                    // Free plan: ad pops up first, then the work screen.
-                    showInterstitialAd(op);
+                try {
+                    if (isPro()) {
+                        openToolSafe(op, false);
+                    } else {
+                        // Free plan: ad first, then the work
+                        // screen; any ad failure opens it anyway.
+                        showInterstitialAd(op);
+                    }
+                } catch (Throwable t) {
+                    Log.d("AudioEditorAds", "tile tap failed: " + t);
+                    cancelPendingInterstitial();
+                    openToolSafe(op, false);
                 }
             }
         });
@@ -4101,15 +4150,72 @@ public class MainActivity extends Activity {
         restoreToolState("settings");
     }
 
+    /** Clear the interstitial guard without opening a tool. */
+    private void cancelPendingInterstitial() {
+        interstitialGen++;
+        pendingOp = null;
+        interstitialShowing = false;
+        interstitialShown = false;
+        interstitialSinceMs = 0;
+        pausedWhileInterstitial = false;
+        if (interstitialWatchdog != null) {
+            interstitialHandler.removeCallbacks(interstitialWatchdog);
+            interstitialWatchdog = null;
+        }
+    }
+
+    /**
+     * Idempotent finisher: clears the guard and (optionally)
+     * opens the pending tool exactly once. Late/duplicate ad
+     * callbacks carry an old generation and become no-ops.
+     */
+    private void finishPendingInterstitial(int gen, boolean open) {
+        if (gen != interstitialGen) return;
+        String op = pendingOp;
+        cancelPendingInterstitial();
+        if (open && op != null
+                && !isFinishing() && !isDestroyed()) {
+            openToolSafe(op, false);
+        }
+    }
+
+    /** openTool with a safety net: never a silent dead tap. */
+    private void openToolSafe(String op, boolean keepFiles) {
+        try {
+            openTool(op, keepFiles);
+        } catch (Throwable t) {
+            Log.d("AudioEditorAds", "openTool failed: " + t);
+            cancelPendingInterstitial();
+            try {
+                toast(T("បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត"));
+            } catch (Throwable ignored) { }
+            try { goHome(); } catch (Throwable ignored) { }
+        }
+    }
+
     /**
      * Free-plan interstitial, frequency capped: at most one
      * per ProLogic.INTERSTITIAL_MIN_GAP_MS, never on every
      * tile tap, and a double tap cannot queue a second ad.
      * Within the cap (or no ad ready, or consent denied) the
      * tool opens directly. PRO skips ads.
+     *
+     * v1.18 fail-open (v1.17 bug: work screens would not
+     * open): if show() neither presents the ad nor fires a
+     * terminal callback, the watchdog / resume recovery /
+     * next-tap stale-guard recovery opens the tool anyway.
+     * The ad can never latch the tiles.
      */
     private void showInterstitialAd(final String op) {
-        if (interstitialShowing || pendingOp != null) return;
+        long now = System.currentTimeMillis();
+        int gate = ProLogic.tileGateDecision(
+                interstitialShowing || pendingOp != null,
+                interstitialSinceMs, now);
+        if (gate == ProLogic.GATE_DROP_DOUBLE_TAP) return;
+        if (gate == ProLogic.GATE_RECOVER_STALE) {
+            Log.d("AudioEditorAds", "stale interstitial guard recovered");
+            cancelPendingInterstitial();
+        }
         ensureAdsAndBilling();
         long last = prefs().getLong("last_interstitial_ms", 0L);
         boolean allowed = ProLogic.interstitialAllowed(isPro(), false,
@@ -4117,18 +4223,47 @@ public class MainActivity extends Activity {
         if (!allowed || ads == null || !ads.canRequestAds()
                 || !ads.interstitialReady()) {
             if (ads != null) ads.loadInterstitial();
-            openTool(op, false);
+            openToolSafe(op, false);
             return;
         }
         pendingOp = op;
         interstitialShowing = true;
-        prefs().edit().putLong("last_interstitial_ms",
-                System.currentTimeMillis()).apply();
+        interstitialShown = false;
+        interstitialSinceMs = System.currentTimeMillis();
+        final int gen = ++interstitialGen;
+        // Watchdog: no presentation within the window means
+        // show() was lost; open the tool anyway.
+        interstitialWatchdog = new Runnable() {
+            @Override public void run() {
+                if (ProLogic.interstitialWatchdogDue(
+                        interstitialShowing, interstitialShown,
+                        interstitialSinceMs,
+                        System.currentTimeMillis())) {
+                    Log.d("AudioEditorAds",
+                            "interstitial watchdog opens tool");
+                    finishPendingInterstitial(gen, true);
+                }
+            }
+        };
+        interstitialHandler.postDelayed(interstitialWatchdog,
+                ProLogic.INTERSTITIAL_SHOW_WATCHDOG_MS + 250);
         ads.showInterstitial(new AdsManager.Done() {
             @Override public void run() {
-                pendingOp = null;
-                interstitialShowing = false;
-                if (!isFinishing() && !isDestroyed()) openTool(op, false);
+                // Actually presented: burn the frequency cap
+                // only now, and disarm the watchdog.
+                if (gen != interstitialGen) return;
+                interstitialShown = true;
+                prefs().edit().putLong("last_interstitial_ms",
+                        System.currentTimeMillis()).apply();
+                if (interstitialWatchdog != null) {
+                    interstitialHandler
+                            .removeCallbacks(interstitialWatchdog);
+                    interstitialWatchdog = null;
+                }
+            }
+        }, new AdsManager.Done() {
+            @Override public void run() {
+                finishPendingInterstitial(gen, true);
             }
         });
     }

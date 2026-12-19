@@ -2,6 +2,7 @@ package com.lyly.audioeditor;
 
 import android.app.Activity;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
@@ -73,6 +74,10 @@ public final class AdsManager {
     private InterstitialAd interstitial;
     private boolean interstitialLoading;
     private long interstitialFailMs;
+    private long interstitialLoadedMs;
+    /** Loaded interstitials go stale; never show an old one. */
+    private static final long INTERSTITIAL_MAX_AGE_MS =
+            50L * 60 * 1000;
     private RewardedAd rewarded;
     private boolean rewardedLoading;
     private long rewardedFailMs;
@@ -257,6 +262,12 @@ public final class AdsManager {
 
     // ---- Interstitial (frequency capped by caller, Free plan) ----
     public void loadInterstitial() {
+        if (interstitial != null && interstitialLoadedMs > 0
+                && System.currentTimeMillis() - interstitialLoadedMs
+                        > INTERSTITIAL_MAX_AGE_MS) {
+            interstitial = null; // stale: discard, reload below
+            interstitialLoadedMs = 0;
+        }
         if (!initialized || interstitial != null || interstitialLoading) return;
         if (System.currentTimeMillis() - interstitialFailMs
                 < LOAD_RETRY_GAP_MS && interstitialFailMs > 0) return;
@@ -276,40 +287,76 @@ public final class AdsManager {
                 });
     }
 
-    public boolean interstitialReady() { return interstitial != null; }
+    public boolean interstitialReady() {
+        if (interstitial == null) return false;
+        if (interstitialLoadedMs > 0
+                && System.currentTimeMillis() - interstitialLoadedMs
+                        > INTERSTITIAL_MAX_AGE_MS) {
+            interstitial = null;
+            interstitialLoadedMs = 0;
+            loadInterstitial();
+            return false;
+        }
+        return true;
+    }
 
     /**
-     * Show the interstitial, then run onDone on dismiss/failure.
-     * If no ad is ready, onDone runs immediately: the user is
-     * never blocked from the work screen.
+     * Show the interstitial. onShown runs when the ad actually
+     * presents (onAdShowedFullScreenContent); onDone runs once
+     * on dismiss/failure. If no ad is ready, the activity is
+     * gone, or show() throws, onDone runs immediately: the
+     * user is never blocked from the work screen (v1.18
+     * fail-open; v1.17 could latch the tile gate forever when
+     * neither callback fired).
      */
-    public void showInterstitial(final Done onDone) {
-        if (interstitial == null) {
+    public void showInterstitial(final Done onShown,
+                                 final Done onDone) {
+        if (!interstitialReady()
+                || activity.isFinishing() || activity.isDestroyed()) {
             loadInterstitial();
             if (onDone != null) onDone.run();
             return;
         }
         final InterstitialAd ad = interstitial;
         interstitial = null;
+        interstitialLoadedMs = 0;
         final boolean[] reported = new boolean[]{false};
-        ad.setFullScreenContentCallback(new FullScreenContentCallback() {
-            @Override public void onAdDismissedFullScreenContent() {
-                loadInterstitial();
-                if (!reported[0]) {
-                    reported[0] = true;
-                    if (onDone != null) onDone.run();
+        try {
+            ad.setFullScreenContentCallback(
+                    new FullScreenContentCallback() {
+                @Override public void onAdShowedFullScreenContent() {
+                    Log.d("AudioEditorAds", "interstitial showed");
+                    if (onShown != null) onShown.run();
                 }
-            }
-            @Override public void onAdFailedToShowFullScreenContent(
-                    AdError e) {
-                loadInterstitial();
-                if (!reported[0]) {
-                    reported[0] = true;
-                    if (onDone != null) onDone.run();
+                @Override public void onAdDismissedFullScreenContent() {
+                    Log.d("AudioEditorAds", "interstitial dismissed");
+                    loadInterstitial();
+                    if (!reported[0]) {
+                        reported[0] = true;
+                        if (onDone != null) onDone.run();
+                    }
                 }
+                @Override public void onAdFailedToShowFullScreenContent(
+                        AdError e) {
+                    Log.d("AudioEditorAds",
+                            "interstitial failed to show: "
+                                    + (e == null ? "?" : e.getCode()));
+                    loadInterstitial();
+                    if (!reported[0]) {
+                        reported[0] = true;
+                        if (onDone != null) onDone.run();
+                    }
+                }
+            });
+            ad.show(activity);
+        } catch (Throwable t) {
+            Log.d("AudioEditorAds", "interstitial show threw: " + t);
+            loadInterstitial();
+            if (!reported[0]) {
+                reported[0] = true;
+                if (onDone != null) onDone.run();
             }
-        });
-        ad.show(activity);
+        }
     }
 
     // ---- Rewarded (Watch Ads: 3 earned = PRO 24h, no ads only) ----
@@ -377,10 +424,19 @@ public final class AdsManager {
                 }
             }
         });
-        ad.show(activity, new OnUserEarnedRewardListener() {
-            @Override public void onUserEarnedReward(RewardItem item) {
-                earned[0] = true;
+        try {
+            ad.show(activity, new OnUserEarnedRewardListener() {
+                @Override public void onUserEarnedReward(RewardItem item) {
+                    earned[0] = true;
+                }
+            });
+        } catch (Throwable t) {
+            Log.d("AudioEditorAds", "rewarded show threw: " + t);
+            loadRewarded();
+            if (!reported[0]) {
+                reported[0] = true;
+                if (onDone != null) onDone.run(REWARD_SHOW_FAILED);
             }
-        });
+        }
     }
 }

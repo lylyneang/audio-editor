@@ -615,5 +615,7 @@ public final class Strings {
   M.put("សេវាសម្លេងរវល់ សាកម្តងទៀត។", new String[]{"Speech service busy, try again.","Layanan suara sibuk, coba lagi.","语音服务忙，请重试。","Dịch vụ giọng nói đang bận, thử lại.","บริการเสียงไม่ว่าง ลองอีกครั้ง","음성 서비스 사용 중, 다시 시도하세요.","音声サービスが混雑しています。もう一度お試しください。","Service vocal occupé, réessayez."});
   M.put("ឯកសារទាំងអស់", new String[]{"All files","Semua berkas","所有文件","Tất cả tệp","ไฟล์ทั้งหมด","모든 파일","すべてのファイル","Tous les fichiers"});
   M.put("ឯកសារនៅក្នុង Outputs។ លុបកម្មវិធី = លុបឯកសារ។", new String[]{"Files are in Outputs. Uninstall = files deleted.","Berkas ada di Outputs. Copot aplikasi = berkas terhapus.","文件在 Outputs 中。卸载应用 = 文件被删除。","Tệp ở trong Outputs. Gỡ ứng dụng = tệp bị xóa.","ไฟล์อยู่ใน Outputs ถอนการติดตั้ง = ไฟล์ถูกลบ","파일은 Outputs에 있습니다. 앱 삭제 = 파일 삭제.","ファイルは Outputs にあります。アンインストール＝ファイル削除。","Fichiers dans Outputs. Désinstaller = fichiers supprimés."});
+  M.put("បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត", new String[]{"Could not open this screen, please try again","Tidak dapat membuka layar ini, coba lagi","无法打开此页面，请重试","Không mở được màn hình này, vui lòng thử lại","เปิดหน้านี้ไม่ได้ โปรดลองอีกครั้ง","이 화면을 열 수 없습니다. 다시 시도하세요","この画面を開けませんでした。もう一度お試しください","Impossible d'ouvrir cet écran, réessayez"});
+
  }
 }

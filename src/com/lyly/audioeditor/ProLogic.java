@@ -69,6 +69,58 @@ public final class ProLogic {
         return nowMs - lastShownMs >= INTERSTITIAL_MIN_GAP_MS;
     }
 
+    // ---- Tile gate fail-open (v1.18: work screens must open) ----
+    // v1.17 bug: if the interstitial show() neither presented
+    // the ad nor fired dismiss/fail, the guard latched forever
+    // and every tile tap was silently dropped. The gate must
+    // therefore recover by itself: a tappable home screen means
+    // no fullscreen ad is covering it, so opening the tool is
+    // always safe.
+
+    /** How long a show() may take to present before recovery. */
+    public static final long INTERSTITIAL_SHOW_WATCHDOG_MS = 4000L;
+
+    public static final int GATE_PROCEED = 0;
+    public static final int GATE_DROP_DOUBLE_TAP = 1;
+    public static final int GATE_RECOVER_STALE = 2;
+
+    /**
+     * Decision for a tile tap while the interstitial guard may
+     * be set. No guard: proceed. Guard younger than the
+     * watchdog: a genuine double tap while the ad is still
+     * presenting, drop it. Guard older than the watchdog (or
+     * of unknown age): the ad never presented or its terminal
+     * callback was lost; recover and proceed with this tap.
+     */
+    public static int tileGateDecision(boolean guardSet,
+                                       long guardSinceMs,
+                                       long nowMs) {
+        if (!guardSet) return GATE_PROCEED;
+        if (guardSinceMs <= 0) return GATE_RECOVER_STALE;
+        return nowMs - guardSinceMs >= INTERSTITIAL_SHOW_WATCHDOG_MS
+                ? GATE_RECOVER_STALE : GATE_DROP_DOUBLE_TAP;
+    }
+
+    /** Watchdog: pending show that never presented is due. */
+    public static boolean interstitialWatchdogDue(boolean guardSet,
+                                                  boolean adShown,
+                                                  long guardSinceMs,
+                                                  long nowMs) {
+        return guardSet && !adShown && guardSinceMs > 0
+                && nowMs - guardSinceMs
+                        >= INTERSTITIAL_SHOW_WATCHDOG_MS;
+    }
+
+    /**
+     * Resume recovery: the activity paused while an interstitial
+     * was pending and has now resumed, so no fullscreen ad is
+     * covering it any more; a still-set guard is stale.
+     */
+    public static boolean resumeRecoveryDue(boolean guardSet,
+                                            boolean pausedWhilePending) {
+        return guardSet && pausedWhilePending;
+    }
+
     // ---- Login / recovery throttle ----
 
     /** Failures allowed before lockout starts. */
