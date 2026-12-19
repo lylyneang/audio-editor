@@ -260,7 +260,8 @@ public class MainActivity extends Activity {
     private String saveWaitButtonText;
     private Runnable saveAdPoll;
     private long saveAdWaitSinceMs;
-    private int saveAdsWatched; // of ProLogic.SAVE_ADS_REQUIRED
+    private int saveAdsWatched;
+    private int saveAdsRequired = 1; // 3 PRO feature, 1 normal
     private boolean shellVisible; // banner never over auth
     private String langReturnOp; // screen to return to after language
     private final Handler proHandler = new Handler(Looper.getMainLooper());
@@ -1355,37 +1356,37 @@ public class MainActivity extends Activity {
         col.addView(sectionTitle(T("Audio Editing  •  កែសម្លេង")));
         col.addView(tileRow(new View[]{
                 tile("TR", "Trim", T("កាត់ខ្លី"), 0xFF0E5E8A, 0xFF123A7A, OP_TRIM, false),
-                tile("MT", "Multi-track Edit", T("ច្រើនបទ"), 0xFF6B3A2A, 0xFF4A2A3A, OP_MULTI, false),
+                tile("MT", "Multi-track Edit", T("ច្រើនបទ"), 0xFF6B3A2A, 0xFF4A2A3A, OP_MULTI, true),
         }));
         col.addView(tileRow(new View[]{
                 tile("MG", "Merge", T("ភ្ជាប់គ្នា"), 0xFF0E4A4A, 0xFF123A5A, OP_MERGE, false),
                 tile("MX", "Mix", T("លាយសម្លេង"), 0xFF3A1B6B, 0xFF2A1B5A, OP_MIX, false),
-                tile("SP", "Split", T("បំបែក"), 0xFF0E4A6B, 0xFF123A6B, OP_SPLIT, false),
+                tile("SP", "Split", T("បំបែក"), 0xFF0E4A6B, 0xFF123A6B, OP_SPLIT, true),
         }));
         col.addView(tileRow(new View[]{
                 tile("IN", "Insert", T("បញ្ចូល"), 0xFF123A6B, 0xFF0E3A5A, OP_INSERT, false),
-                tile("VOL", "Volume Booster", T("បង្កើនសម្លេង"), 0xFF0E4A3A, 0xFF123A4A, OP_VOLUME, false),
+                tile("VOL", "Volume Booster", T("បង្កើនសម្លេង"), 0xFF0E4A3A, 0xFF123A4A, OP_VOLUME, true),
                 spacer(),
         }));
         col.addView(sectionTitle(T("Audio Processing  •  ដំណើរការ")));
         col.addView(tileRow(new View[]{
                 tile("MP3", "Video to MP3", T("វីដេអូ → សម្លេង"), 0xFF4A1B5A, 0xFF3A1B6B, OP_V2MP3, false),
-                tile("MP4", "MP3 to Video", T("សម្លេង → វីដេអូ"), 0xFF6B4A1B, 0xFF5A3A2A, OP_MP32V, false),
-                tile("NR", "Noise Remover", T("ដកសម្លេងរំខាន"), 0xFF0E5A4A, 0xFF0E4A5A, OP_NOISE, false),
+                tile("MP4", "MP3 to Video", T("សម្លេង → វីដេអូ"), 0xFF6B4A1B, 0xFF5A3A2A, OP_MP32V, true),
+                tile("NR", "Noise Remover", T("ដកសម្លេងរំខាន"), 0xFF0E5A4A, 0xFF0E4A5A, OP_NOISE, true),
         }));
         col.addView(tileRow(new View[]{
-                tile("WAV", "Convert to WAV", T("ប្តូរទៅ WAV"), 0xFF0E5A3A, 0xFF123A5A, OP_WAV, false),
-                tile("SM", "Sound Mastering", T("កែសម្លេងចុងក្រោយ"), 0xFF6B3A1B, 0xFF4A2A5A, OP_MASTER, false),
+                tile("WAV", "Convert to WAV", T("ប្តូរទៅ WAV"), 0xFF0E5A3A, 0xFF123A5A, OP_WAV, true),
+                tile("SM", "Sound Mastering", T("កែសម្លេងចុងក្រោយ"), 0xFF6B3A1B, 0xFF4A2A5A, OP_MASTER, true),
                 spacer(),
         }));
         col.addView(sectionTitle(T("Creative  •  ច្នៃប្រឌិត")));
         col.addView(tileRow(new View[]{
                 tile("EQ", "Equalizer", T("កែតាមប្រេកង់"), 0xFF6B4A1B, 0xFF4A2A3A, OP_EQ, false),
-                tile("TXT", "Text to Audio", T("អត្ថបទ→សម្លេង"), 0xFF5A1B4A, 0xFF3A1B6B, OP_TTS, false),
-                tile("STT", "Speech to Text", T("សម្លេង→អត្ថបទ"), 0xFF0E4A6B, 0xFF123A5A, OP_STT, false),
+                tile("TXT", "Text to Audio", T("អត្ថបទ→សម្លេង"), 0xFF5A1B4A, 0xFF3A1B6B, OP_TTS, true),
+                tile("STT", "Speech to Text", T("សម្លេង→អត្ថបទ"), 0xFF0E4A6B, 0xFF123A5A, OP_STT, true),
         }));
         col.addView(tileRow(new View[]{
-                tile("VC", "Voice Changer", T("ប្តូរសម្លេង"), 0xFF0E5A4A, 0xFF0E3A5A, OP_VOICE, false),
+                tile("VC", "Voice Changer", T("ប្តូរសម្លេង"), 0xFF0E5A4A, 0xFF0E3A5A, OP_VOICE, true),
                 tile("REC", "Recorder", T("ថតសម្លេង"), 0xFF6B2A1B, 0xFF4A1B3A, OP_REC, false),
                 spacer(),
         }));
@@ -1426,8 +1427,9 @@ public class MainActivity extends Activity {
 
     private View tile(String icon, String name, String khmer, int c1, int c2,
                       final String op, boolean premium) {
-        // premium is ignored: PRO = no ads only, every feature
-        // is free, so tiles carry no PRO badge.
+        // PRO feature (Lyly red-checked): small PRO badge.
+        // Still opens immediately for everyone; Free saving
+        // from it watches 3 ads, non-PRO features 1 ad.
         controlCount++;
         FrameLayout frame = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable(
@@ -1485,6 +1487,25 @@ public class MainActivity extends Activity {
         }
         frame.addView(inner, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (premium) {
+            TextView pro = new TextView(this);
+            pro.setText("PRO");
+            pro.setTextColor(0xFF06222E);
+            pro.setTextSize(10);
+            pro.setTypeface(Typeface.DEFAULT_BOLD);
+            pro.setPadding(dp(6), dp(2), dp(6), dp(2));
+            GradientDrawable proBg = new GradientDrawable();
+            proBg.setColor(0xFFFFC94D);
+            proBg.setCornerRadius(dp(999));
+            pro.setBackground(proBg);
+            FrameLayout.LayoutParams proLp =
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.TOP | Gravity.END);
+            proLp.setMargins(0, dp(6), dp(6), 0);
+            frame.addView(pro, proLp);
+        }
         frame.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(final View v) {
                 v.setAlpha(0.55f);
@@ -4226,8 +4247,8 @@ public class MainActivity extends Activity {
     private void setSaveButtonWaiting() {
         if (saveWaitButton == null) return;
         saveWaitButton.setText(String.format(Locale.US, "Ads %d/%d",
-                ProLogic.saveAdCurrent(saveAdsWatched),
-                ProLogic.SAVE_ADS_REQUIRED));
+                ProLogic.saveAdCurrent(saveAdsWatched, saveAdsRequired),
+                saveAdsRequired));
         saveWaitButton.setEnabled(false);
         saveWaitButton.setAlpha(0.6f);
     }
@@ -4278,8 +4299,8 @@ public class MainActivity extends Activity {
 
     /**
      * v1.19 save gate (Lyly): work first, small Save button;
-     * when finishing, Free users watch 3 interstitials in
-     * a row to the end/close first (Lyly: «ត្រូវមើល ads 3
+     * when finishing, Free users watch 3 interstitials in a row
+     * (PRO feature) or 1 (non-PRO feature) to the end/close first (Lyly: «ត្រូវមើល ads 3
      * ជាប់គ្នា ទើបអាចរក្សាទុកបាន»), then saving proceeds
      * automatically.
      * PRO saves immediately (PRO = no ads only). Lyly
@@ -4314,6 +4335,7 @@ public class MainActivity extends Activity {
         }
         pendingSave = save;
         saveAdsWatched = 0;
+        saveAdsRequired = ProLogic.saveAdsRequired(currentOp);
         if (decision == ProLogic.SAVE_AD_WAIT_LOAD) {
             waitForSaveAd();
             return;
@@ -4405,11 +4427,11 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** One save ad finished: next in a row, or save after 3rd. */
+    /** One save ad finished: next ad, or save when complete. */
     private void saveAdClosed(int gen) {
         if (gen != interstitialGen || pendingSave == null) return;
         saveAdsWatched++;
-        if (ProLogic.saveAdsComplete(saveAdsWatched)) {
+        if (ProLogic.saveAdsComplete(saveAdsWatched, saveAdsRequired)) {
             finishPendingInterstitial(gen, true);
             return;
         }

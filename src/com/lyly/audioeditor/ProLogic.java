@@ -155,19 +155,39 @@ public final class ProLogic {
         return SAVE_AD_SHOW;
     }
 
-    /** Interstitials in a row before a Free save (Lyly v1.19:
-     * «ត្រូវមើល ads 3 ជាប់គ្នា ទើបអាចរក្សាទុកបាន»). */
-    public static final int SAVE_ADS_REQUIRED = 3;
+    /** Lyly v1.19: «៣ជាប់គ្នា សម្រាប់តែ pro មិនមែនpro
+     * តែមួយបានហើយ» — 3 ads in a row only for PRO features;
+     * non-PRO features need only 1 ad to save. PRO users
+     * (paid or 24h) save with no ads on every feature. */
+    public static final int SAVE_ADS_PRO_FEATURE = 3;
+    public static final int SAVE_ADS_NORMAL_FEATURE = 1;
+
+    /** PRO features red-checked by Lyly 2026-12-20. */
+    public static boolean isProFeature(String op) {
+        if (op == null) return false;
+        return op.equals("multi") || op.equals("split")
+                || op.equals("volume") || op.equals("mp32v")
+                || op.equals("noise") || op.equals("convertwav")
+                || op.equals("mastering")
+                || op.equals("text2audio")
+                || op.equals("speech2text")
+                || op.equals("voicechanger");
+    }
+
+    /** Ads in a row a Free user watches to save from op. */
+    public static int saveAdsRequired(String op) {
+        return isProFeature(op) ? SAVE_ADS_PRO_FEATURE
+                : SAVE_ADS_NORMAL_FEATURE;
+    }
 
     /** Save only after all required save ads were watched. */
-    public static boolean saveAdsComplete(int watched) {
-        return watched >= SAVE_ADS_REQUIRED;
+    public static boolean saveAdsComplete(int watched, int required) {
+        return watched >= required;
     }
 
     /** 1-based number of the save ad now loading/showing. */
-    public static int saveAdCurrent(int watched) {
-        return Math.min(Math.max(watched, 0) + 1,
-                SAVE_ADS_REQUIRED);
+    public static int saveAdCurrent(int watched, int required) {
+        return Math.min(Math.max(watched, 0) + 1, required);
     }
 
     /** Max time a Save tap waits for one ad to load. */
