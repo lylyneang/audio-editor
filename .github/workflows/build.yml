@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -52,9 +54,21 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease bundleRelease --stacktrace
+      # Artifact storage quota can block uploads; the release
+      # asset below is the reliable delivery path, artifact is
+      # best-effort only.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: AudioEditor-APK
           path: |
             build/outputs/apk/release/*.apk
             build/outputs/bundle/release/*.aab
+      - name: Publish APK + AAB as release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/outputs/apk/release/*.apk AudioEditor-v1.17-code18-20261219.apk
+          cp build/outputs/bundle/release/*.aab AudioEditor-v1.17-code18-20261219.aab
+          ls -l AudioEditor-v1.17-code18-20261219.apk AudioEditor-v1.17-code18-20261219.aab
+          gh release create v1.17-code18 AudioEditor-v1.17-code18-20261219.apk AudioEditor-v1.17-code18-20261219.aab --title "Audio Editor v1.17 code18" --notes "TEST AdMob IDs. PRO = no ads only. targetSdk 36, Billing 8.3.0." || gh release upload v1.17-code18 AudioEditor-v1.17-code18-20261219.apk AudioEditor-v1.17-code18-20261219.aab --clobber
