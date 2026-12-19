@@ -176,9 +176,24 @@ public class TileTapTest {
             tile = device.findObject(By.desc("Speech to Text"));
             assertNotNull("STT tile lost while scrolling", tile);
         }
-        tile.click();
-        UiObject2 field = device.wait(Until.findObject(
-                By.clazz("android.widget.EditText")), 10000);
+        UiObject2 field = null;
+        for (int attempt = 0; attempt < 3 && field == null; attempt++) {
+            tile.click();
+            field = device.wait(Until.findObject(
+                    By.clazz("android.widget.EditText")), 8000);
+            if (field == null) {
+                // Tap may have landed on nav/banner edge:
+                // scroll a little and re-find the tile.
+                device.swipe(device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() * 3 / 4,
+                        device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() / 2, 20);
+                device.waitForIdle(800);
+                UiObject2 again = device.findObject(
+                        By.desc("Speech to Text"));
+                if (again != null) tile = again;
+            }
+        }
         assertNotNull("STT text field not found", field);
         // Result field is the tall one; type into every empty
         // field is wrong (name field), so pick by hint text.
