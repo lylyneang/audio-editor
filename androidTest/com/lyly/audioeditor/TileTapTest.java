@@ -64,11 +64,12 @@ public class TileTapTest {
                 Until.gone(By.desc("Trim")), 10000);
         assertTrue("Work screen did not open after tile tap",
                 opened);
-        UiObject2 back = device.wait(
-                Until.findObject(By.textContains("Back")), 5000);
-        if (back == null) {
-            back = device.findObject(By.textContains("ត្រឡប់"));
+        // Work screen proof: Save MP3/WAV buttons or title.
+        UiObject2 proof = device.wait(
+                Until.findObject(By.text("MP3")), 5000);
+        if (proof == null) {
+            proof = device.findObject(By.textContains("Trim"));
         }
-        assertNotNull("Work screen back button not found", back);
+        assertNotNull("Work screen content not found", proof);
     }
 }
