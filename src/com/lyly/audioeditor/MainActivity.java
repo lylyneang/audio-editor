@@ -1352,10 +1352,17 @@ public class MainActivity extends Activity {
      * PRO and on auth). Attached once, not reloaded per visit.
      */
     private View makeAdBanner() {
+        // Lyly: banner was blocking the app. Fixed-height
+        // slot in the layout column (never an overlay),
+        // clipped, never clickable: touches outside the
+        // 50dp strip always reach the tiles below.
         bannerContainer = new FrameLayout(this);
+        bannerContainer.setClickable(false);
+        bannerContainer.setFocusable(false);
+        bannerContainer.setClipChildren(true);
+        bannerContainer.setClipToPadding(true);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
         blp.setMargins(0, dp(2), 0, dp(6));
         bannerContainer.setLayoutParams(blp);
         bannerContainer.setVisibility(isPro() ? View.GONE : View.VISIBLE);
