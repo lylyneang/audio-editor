@@ -241,6 +241,11 @@ public class MainActivity extends Activity {
     // v1.12 real AdMob + Play Billing
     private AdsManager ads;
     private BillingManager billing;
+    // v1.20: consent/ads/billing initialise ONCE per process.
+    // Re-running UMP consent on every home/resume/tile tap
+    // (v1.17+) can put an invisible consent activity over the
+    // home screen on old Play Services, eating every touch.
+    private boolean adsBillingStarted;
     private FrameLayout bannerContainer;
     private String proPrice; // formatted price from Play only
     private TextView proPriceView; // open PRO dialog price line
@@ -646,7 +651,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly"));
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.20");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -1212,6 +1217,14 @@ public class MainActivity extends Activity {
 
     private void ensureAdsAndBillingInner() {
         if (gateState() != Account.GATE_ENTER) return;
+        if (adsBillingStarted) {
+            // Already initialised once: only re-attach banner.
+            if (ads != null && bannerContainer != null && !isPro()) {
+                ads.attachBanner(bannerContainer);
+            }
+            return;
+        }
+        adsBillingStarted = true;
         if (ads == null) ads = new AdsManager(this);
         if (bannerContainer != null && !isPro()) {
             ads.attachBanner(bannerContainer);
@@ -1443,6 +1456,9 @@ public class MainActivity extends Activity {
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
         inner.setGravity(Gravity.CENTER);
+        // Children must never intercept the tile tap.
+        inner.setClickable(false);
+        inner.setFocusable(false);
         // Letter badge (e.g. AI / EQ / WAV): plain ASCII text always
         // renders; emoji/symbol glyphs can show as tofu boxes on some
         // phones (Vivo Y21), so no symbol icons anywhere in the UI.
@@ -1485,6 +1501,10 @@ public class MainActivity extends Activity {
             kh.setMaxLines(2);
             inner.addView(kh);
         }
+        for (int i = 0; i < inner.getChildCount(); i++) {
+            inner.getChildAt(i).setClickable(false);
+            inner.getChildAt(i).setFocusable(false);
+        }
         frame.addView(inner, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (premium) {
@@ -1518,7 +1538,10 @@ public class MainActivity extends Activity {
                 // blocks work. The interstitial preloads in
                 // the background while working, for Save.
                 openToolSafe(op, false);
-                preloadSaveAd();
+                // v1.20: NO ads/billing work on the tile-tap
+                // path. The save interstitial preloads from
+                // goHome/onResume instead, so nothing can
+                // stall or overlay the work screen opening.
             }
         });
         return frame;
@@ -4291,7 +4314,10 @@ public class MainActivity extends Activity {
             Log.d("AudioEditorAds", "openTool failed: " + t);
             cancelPendingInterstitial();
             try {
-                toast(T("បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត"));
+                // Show the error type so a phone screenshot
+                // identifies the failure (no logcat needed).
+                toast(T("បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត")
+                        + " [" + t.getClass().getSimpleName() + "]");
             } catch (Throwable ignored) { }
             try { goHome(); } catch (Throwable ignored) { }
         }
@@ -4782,11 +4808,9 @@ public class MainActivity extends Activity {
         busyViews.clear();
         files = toolFiles.open(op, keepFiles);
         currentOp = op;
-        if (toolView != null) { content.removeView(toolView); toolView = null; }
-        createView.setVisibility(View.GONE);
-        outputsView.setVisibility(View.GONE);
-        navCreate.setTextColor(CYAN);
-        navOutputs.setTextColor(0xFF8A93B8);
+        // v1.20: build the whole screen FIRST, swap views
+        // LAST. If building throws, home stays visible and
+        // openToolSafe reports it instead of a blank screen.
 
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(NAVY);
@@ -4829,8 +4853,13 @@ public class MainActivity extends Activity {
         else if (OP_MASTER.equals(op)) buildMasteringScreen(col);
         else buildWavScreen(col);
 
+        if (toolView != null) { content.removeView(toolView); }
         toolView = sv;
         content.addView(toolView);
+        createView.setVisibility(View.GONE);
+        outputsView.setVisibility(View.GONE);
+        navCreate.setTextColor(CYAN);
+        navOutputs.setTextColor(0xFF8A93B8);
         restoreToolState(op);
         Integer scrollY = scrollByOp.get(op);
         if (scrollY != null && scrollY > 0) {
