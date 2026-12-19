@@ -178,7 +178,12 @@ public class TileTapTest {
         }
         UiObject2 field = null;
         for (int attempt = 0; attempt < 3 && field == null; attempt++) {
-            tile.click();
+            try { tile.click(); } catch (RuntimeException stale) {
+                // Screen may already have opened.
+                field = device.wait(Until.findObject(
+                        By.clazz("android.widget.EditText")), 8000);
+                break;
+            }
             field = device.wait(Until.findObject(
                     By.clazz("android.widget.EditText")), 8000);
             if (field == null) {
