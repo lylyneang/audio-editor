@@ -6,6 +6,7 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
+import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
@@ -28,10 +29,13 @@ import java.util.Locale;
  */
 public class AudioEngine {
 
-    /** Maximum decoded length accepted by {@link #decode}. */
-    private static final long MAX_DURATION_SEC = 60L * 60L; // 60 minutes
-    /** Absolute sample cap, protects against absurd channel/rate combos. */
-    private static final long MAX_SAMPLES = 200000000L; // ~400 MB PCM ceiling for 4 GB phones
+    /** Maximum decoded length accepted by {@link #decode}: 15 min.
+     *  Longer files get a clear error instead of an OOM crash on a
+     *  4 GB phone (Vivo Y21); preview decodes only its first part. */
+    public static final long MAX_DURATION_SEC = 15L * 60L;
+    /** Absolute sample cap: 64M samples = 128 MB PCM, so decode +
+     *  one processed copy stays inside a large heap. */
+    private static final long MAX_SAMPLES = 64000000L;
     private static final long NO_PROGRESS_TIMEOUT_MS = 30000L;
 
     /** Interleaved 16-bit PCM audio. */
@@ -69,9 +73,52 @@ public class AudioEngine {
      *
      * @throws Exception with a clear message if there is no audio track,
      *                   the format is unsupported, or the audio is longer
-     *                   than 60 minutes.
+     *                   than {@link #MAX_DURATION_SEC}.
      */
     public static Pcm decode(Context ctx, Uri uri) throws Exception {
+        return decodeInternal(ctx, uri, 0, MAX_DURATION_SEC, false);
+    }
+
+    /**
+     * Decodes only [startSec, endSec) of the first audio track:
+     * the extractor seeks to the sync sample before startSec and
+     * decoding stops at endSec, so trimming 1 minute out of a
+     * long video never decodes the whole file. The range length
+     * (not the whole file) is what the 15-minute cap applies to.
+     * Frames before startSec (sync-sample lead-in) are dropped
+     * using the codec output timestamps.
+     */
+    public static Pcm decodeRange(Context ctx, Uri uri,
+            double startSec, double endSec) throws Exception {
+        double start = Math.max(0, Double.isNaN(startSec) ? 0 : startSec);
+        double len = endSec - start;
+        if (Double.isNaN(len) || len <= 0) {
+            throw new Exception(Strings.t("ផ្នែកដែលជ្រើសទទេ។"));
+        }
+        if (len > MAX_DURATION_SEC) {
+            throw new Exception(Strings.t(
+                    "ឯកសារវែងពេក កែមិនបានទេ។ សូមប្រើឯកសារខ្លីជាងនេះ។"));
+        }
+        return decodeInternal(ctx, uri, start, len, true);
+    }
+
+    /**
+     * Decodes at most {@code maxSec} seconds from the start and then
+     * stops — the rest of the file is never decoded (live preview
+     * cap, applied BEFORE the memory is spent). A longer file is
+     * truncated, not an error.
+     */
+    public static Pcm decodeLimited(Context ctx, Uri uri, double maxSec)
+            throws Exception {
+        double cap = (Double.isNaN(maxSec) || maxSec <= 0)
+                ? MAX_DURATION_SEC : Math.min(maxSec, MAX_DURATION_SEC);
+        return decodeInternal(ctx, uri, 0, cap, true);
+    }
+
+    private static Pcm decodeInternal(Context ctx, Uri uri,
+                                      double startSec, double maxSec,
+                                      boolean truncate)
+            throws Exception {
         if (ctx == null || uri == null) {
             throw new Exception(Strings.t("មិនបានជ្រើសឯកសារសម្លេងទេ។"));
         }
@@ -115,6 +162,16 @@ public class AudioEngine {
                 throw new Exception(Strings.t("រកមិនឃើញសម្លេងក្នុងឯកសារនេះទេ។"));
             }
             extractor.selectTrack(trackIndex);
+            if (startSec > 0) {
+                // Previous sync sample: lead-in frames before
+                // startSec are dropped from codec output below.
+                extractor.seekTo((long) (startSec * 1000000.0),
+                        MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+            }
+            long endUs = startSec > 0 || truncate
+                    ? (long) ((startSec + maxSec) * 1000000.0)
+                    : Long.MAX_VALUE;
+            long dropSamples = -1; // set from first output pts
 
             int sampleRate = getIntOr(trackFormat, MediaFormat.KEY_SAMPLE_RATE, 44100);
             int channels = getIntOr(trackFormat, MediaFormat.KEY_CHANNEL_COUNT, 2);
@@ -126,6 +183,17 @@ public class AudioEngine {
             if (channels <= 0 || channels > 8) {
                 throw new Exception(Strings.t("ចំនួនឆានែលមិនគាំទ្រ៖ ") + channels);
             }
+            long durationUs = -1;
+            try {
+                durationUs = trackFormat.getLong(MediaFormat.KEY_DURATION);
+            } catch (Exception ignored) {
+            }
+            if (!truncate && durationUs > 0
+                    && durationUs / 1000000.0 > MAX_DURATION_SEC + 1) {
+                throw new Exception(Strings.t(
+                        "ឯកសារវែងពេក កែមិនបានទេ។ សូមប្រើឯកសារខ្លីជាងនេះ។"));
+            }
+            long limitFrames = (long) Math.ceil(maxSec * sampleRate);
 
             try {
                 codec = MediaCodec.createDecoderByType(mime);
@@ -139,7 +207,16 @@ public class AudioEngine {
                 throw new Exception(Strings.t("ចាប់ផ្តើមបើកសម្លេង ") + mime + Strings.t(" មិនបានទេ។"), e);
             }
 
-            short[] buffer = new short[1 << 16];
+            // Pre-size from the container duration (capped) so a long
+            // file does not pay repeated growth copies.
+            long estSamples = durationUs > 0
+                    ? (long) (Math.min(durationUs / 1000000.0,
+                            startSec + maxSec) * sampleRate) * channels
+                    : 0;
+            long capSamples = Math.min(MAX_SAMPLES, limitFrames * channels);
+            int initial = (int) Math.max(1 << 16,
+                    Math.min(capSamples, estSamples + 65536));
+            short[] buffer = new short[initial];
             int sampleCount = 0;
             boolean inputEos = false;
             boolean outputEos = false;
@@ -158,7 +235,11 @@ public class AudioEngine {
                             throw new Exception(Strings.t("កម្មវិធីបើកសម្លេងមានបញ្ហា។"));
                         }
                         in.clear();
-                        int size = extractor.readSampleData(in, 0);
+                        long sampleTimeUs = extractor.getSampleTime();
+                        int size = (sampleTimeUs > 0
+                                && endUs != Long.MAX_VALUE
+                                && sampleTimeUs > endUs + 1000000L)
+                                ? -1 : extractor.readSampleData(in, 0);
                         if (size < 0) {
                             codec.queueInputBuffer(inIndex, 0, 0, 0,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM);
@@ -182,15 +263,37 @@ public class AudioEngine {
                             out.limit(info.offset + info.size);
                             out.order(ByteOrder.nativeOrder());
 
-                            // Work out how many interleaved samples this is.
-                            int incoming;
-                            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                                incoming = info.size / 4;
-                            } else if (pcmEncoding == AudioFormat.ENCODING_PCM_8BIT) {
-                                incoming = info.size;
-                            } else {
-                                // 16-bit is the default / expected encoding.
-                                incoming = info.size / 2;
+                            // Work out how many interleaved samples
+                            // this is. Float / 8 / 16 / 24-bit packed
+                            // / 32-bit are read correctly; anything
+                            // else fails clearly instead of being
+                            // misread as 16-bit garbage.
+                            int bytesPer = FileLogic
+                                    .pcmBytesPerSample(pcmEncoding);
+                            if (bytesPer < 0) {
+                                codec.releaseOutputBuffer(outIndex, false);
+                                throw new Exception(Strings.t(
+                                        "ទម្រង់សម្លេងនេះមិនគាំទ្រទេ។"));
+                            }
+                            int incoming = info.size / bytesPer;
+                            // Range decode: drop sync lead-in frames
+                            // before startSec (first output pts).
+                            int skip = 0;
+                            if (startSec > 0) {
+                                if (dropSamples < 0) {
+                                    long leadUs = (long) (startSec
+                                            * 1000000.0)
+                                            - info.presentationTimeUs;
+                                    dropSamples = leadUs <= 0 ? 0
+                                            : (leadUs * sampleRate
+                                                    / 1000000L) * channels;
+                                }
+                                if (dropSamples > 0) {
+                                    skip = (int) Math.min(
+                                            (long) incoming, dropSamples);
+                                    dropSamples -= skip;
+                                    incoming -= skip;
+                                }
                             }
                             // Only whole frames.
                             if (channels > 0) {
@@ -200,35 +303,80 @@ public class AudioEngine {
                             long totalAfter = (long) sampleCount + incoming;
                             long framesAfter = (channels > 0)
                                     ? totalAfter / channels : totalAfter;
-                            if (framesAfter > (MAX_DURATION_SEC + 1) * (long) sampleRate
-                                    || totalAfter > MAX_SAMPLES) {
+                            boolean hitLimit = false;
+                            if (framesAfter > limitFrames) {
+                                if (!truncate) {
+                                    codec.releaseOutputBuffer(outIndex, false);
+                                    throw new Exception(Strings.t(
+                                            "ឯកសារវែងពេក កែមិនបានទេ។ សូមប្រើឯកសារខ្លីជាងនេះ។"));
+                                }
+                                // Preview cap: keep only up to the limit,
+                                // then stop decoding entirely.
+                                long keep = limitFrames * channels - sampleCount;
+                                incoming = (int) Math.max(0, keep);
+                                hitLimit = true;
+                                if (incoming == 0) {
+                                    codec.releaseOutputBuffer(outIndex, false);
+                                    outputEos = true;
+                                    break;
+                                }
+                            }
+                            if ((long) sampleCount + incoming > MAX_SAMPLES) {
                                 codec.releaseOutputBuffer(outIndex, false);
-                                throw new Exception(
-                                        Strings.t("ឯកសារវែងពេក កែមិនបានទេ។ សូមប្រើឯកសារខ្លីជាងនេះ។"));
+                                throw new Exception(Strings.t(
+                                        "ឯកសារវែងពេក កែមិនបានទេ។ សូមប្រើឯកសារខ្លីជាងនេះ។"));
                             }
                             buffer = ensureCapacity(buffer, sampleCount + incoming);
 
                             if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
                                 FloatBuffer fb = out.asFloatBuffer();
                                 for (int i = 0; i < incoming; i++) {
-                                    float v = fb.get(i);
+                                    float v = fb.get(skip + i);
                                     if (Float.isNaN(v)) {
                                         v = 0f;
                                     }
+                                    if (v > 1f) v = 1f;
+                                    if (v < -1f) v = -1f;
                                     buffer[sampleCount + i] =
                                             clampShort(Math.round(v * 32767f));
                                 }
+                            } else if (pcmEncoding
+                                    == FileLogic.ENC_PCM_24BIT_PACKED) {
+                                for (int i = 0; i < incoming; i++) {
+                                    int o = info.offset + (skip + i) * 3;
+                                    int v = (out.get(o) & 0xFF)
+                                            | ((out.get(o + 1) & 0xFF) << 8)
+                                            | (out.get(o + 2) << 16);
+                                    buffer[sampleCount + i] = FileLogic
+                                            .pcmSampleToShort(pcmEncoding, v);
+                                }
+                            } else if (pcmEncoding
+                                    == FileLogic.ENC_PCM_32BIT) {
+                                java.nio.IntBuffer ib = out.asIntBuffer();
+                                for (int i = 0; i < incoming; i++) {
+                                    buffer[sampleCount + i] = FileLogic
+                                            .pcmSampleToShort(pcmEncoding,
+                                                    ib.get(skip + i));
+                                }
                             } else if (pcmEncoding == AudioFormat.ENCODING_PCM_8BIT) {
                                 for (int i = 0; i < incoming; i++) {
-                                    int unsigned = out.get(info.offset + i) & 0xFF;
-                                    buffer[sampleCount + i] =
-                                            clampShort((unsigned - 128) << 8);
+                                    int unsigned = out.get(
+                                            info.offset + skip + i) & 0xFF;
+                                    buffer[sampleCount + i] = FileLogic
+                                            .pcmSampleToShort(pcmEncoding,
+                                                    unsigned);
                                 }
                             } else {
                                 ShortBuffer sb = out.asShortBuffer();
+                                sb.position(skip);
                                 sb.get(buffer, sampleCount, incoming);
                             }
                             sampleCount += incoming;
+                            if (hitLimit) {
+                                codec.releaseOutputBuffer(outIndex, false);
+                                outputEos = true;
+                                break;
+                            }
                         }
                     }
                     boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
@@ -307,7 +455,10 @@ public class AudioEngine {
 
     /**
      * Returns the duration in seconds of the first audio track, or -1
-     * if it cannot be determined. Never throws.
+     * if it cannot be determined. Never throws. Falls back from the
+     * container track duration to MediaMetadataRetriever, then to
+     * seeking to the last sample, so sliders are not capped at 1 s
+     * for files whose container omits the duration.
      */
     public static double probeDurationSec(Context ctx, Uri uri) {
         if (ctx == null || uri == null) {
@@ -337,12 +488,23 @@ public class AudioEngine {
                         }
                     } catch (Exception ignored) {
                     }
+                    double fromRetriever = retrieverDurationSec(ctx, uri);
+                    if (fromRetriever > 0) return fromRetriever;
+                    // Last resort: seek to the end, read sample time.
+                    try {
+                        extractor.selectTrack(i);
+                        extractor.seekTo(Long.MAX_VALUE / 2,
+                                MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                        long pts = extractor.getSampleTime();
+                        if (pts > 0) return pts / 1000000.0;
+                    } catch (Exception ignored) {
+                    }
                     return -1;
                 }
             }
             return -1;
         } catch (Exception e) {
-            return -1;
+            return retrieverDurationSec(ctx, uri);
         } finally {
             if (extractor != null) {
                 try {
@@ -357,6 +519,119 @@ public class AudioEngine {
                 }
             }
         }
+    }
+
+    private static double retrieverDurationSec(Context ctx, Uri uri) {
+        MediaMetadataRetriever r = null;
+        try {
+            r = new MediaMetadataRetriever();
+            r.setDataSource(ctx, uri);
+            String d = r.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (d != null) {
+                long ms = Long.parseLong(d);
+                if (ms > 0) return ms / 1000.0;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (r != null) {
+                try {
+                    r.release();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Sample rate of the first audio track, or -1 if unknown.
+     * Never throws. (EQ screen uses it to label/disable bands
+     * above Nyquist.)
+     */
+    public static int probeSampleRate(Context ctx, Uri uri) {
+        if (ctx == null || uri == null) return -1;
+        ParcelFileDescriptor pfd = null;
+        MediaExtractor extractor = null;
+        try {
+            pfd = ctx.getContentResolver().openFileDescriptor(uri, "r");
+            if (pfd == null) return -1;
+            extractor = new MediaExtractor();
+            extractor.setDataSource(pfd.getFileDescriptor());
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat f = extractor.getTrackFormat(i);
+                String m = null;
+                try {
+                    m = f.getString(MediaFormat.KEY_MIME);
+                } catch (Exception ignored) {
+                }
+                if (m != null && m.startsWith("audio/")) {
+                    int rate = getIntOr(f, MediaFormat.KEY_SAMPLE_RATE, -1);
+                    if (rate > 0) return rate;
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (extractor != null) {
+                try { extractor.release(); } catch (Exception ignored) { }
+            }
+            if (pfd != null) {
+                try { pfd.close(); } catch (Exception ignored) { }
+            }
+        }
+        MediaMetadataRetriever r = null;
+        try {
+            r = new MediaMetadataRetriever();
+            r.setDataSource(ctx, uri);
+            String v = r.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_SAMPLERATE);
+            if (v != null) {
+                int rate = Integer.parseInt(v);
+                if (rate > 0) return rate;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (r != null) {
+                try { r.release(); } catch (Exception ignored) { }
+            }
+        }
+        return -1;
+    }
+
+    /** Channel count of the first audio track, or -1. Never throws. */
+    public static int probeChannels(Context ctx, Uri uri) {
+        if (ctx == null || uri == null) return -1;
+        ParcelFileDescriptor pfd = null;
+        MediaExtractor extractor = null;
+        try {
+            pfd = ctx.getContentResolver().openFileDescriptor(uri, "r");
+            if (pfd == null) return -1;
+            extractor = new MediaExtractor();
+            extractor.setDataSource(pfd.getFileDescriptor());
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat f = extractor.getTrackFormat(i);
+                String m = null;
+                try {
+                    m = f.getString(MediaFormat.KEY_MIME);
+                } catch (Exception ignored) {
+                }
+                if (m != null && m.startsWith("audio/")) {
+                    int ch = getIntOr(f, MediaFormat.KEY_CHANNEL_COUNT, -1);
+                    if (ch > 0) return ch;
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (extractor != null) {
+                try { extractor.release(); } catch (Exception ignored) { }
+            }
+            if (pfd != null) {
+                try { pfd.close(); } catch (Exception ignored) { }
+            }
+        }
+        return -1;
     }
 
     // ------------------------------------------------------------------
@@ -573,10 +848,126 @@ public class AudioEngine {
     // ------------------------------------------------------------------
 
     /**
-     * Resamples with linear interpolation and converts between mono
-     * and stereo (other channel counts: extra channels are dropped,
-     * missing channels duplicate the last source channel, downmix to
-     * mono averages all channels).
+     * Best output format for combining tracks: the highest sample
+     * rate of any track, stereo if any track is stereo (or more),
+     * mono only if every track is mono — never a silent downgrade
+     * to the first track's format. Memory-aware: if the estimated
+     * output at that rate would exceed the sample budget, the rate
+     * steps down through standard rates until it fits (4 GB phone).
+     *
+     * @return {sampleRate, channels}
+     */
+    public static int[] bestFormat(Pcm[] parts, double outputDurSec) {
+        int[] rates = new int[parts == null ? 0 : parts.length];
+        int[] chans = new int[rates.length];
+        for (int i = 0; i < rates.length; i++) {
+            rates[i] = parts[i] == null ? 0 : parts[i].sampleRate;
+            chans[i] = parts[i] == null ? 0 : parts[i].channels;
+        }
+        return bestFormatFor(rates, chans, outputDurSec);
+    }
+
+    /** {@link #bestFormat} from probed rates/channels. */
+    public static int[] bestFormatFor(int[] rates, int[] channelsIn,
+                                      double outputDurSec) {
+        int rate = 8000;
+        int channels = 1;
+        if (rates != null) {
+            for (int r : rates) if (r > rate) rate = r;
+        }
+        if (channelsIn != null) {
+            for (int c : channelsIn) if (c >= 2) channels = 2;
+        }
+        double dur = (Double.isNaN(outputDurSec) || outputDurSec < 0)
+                ? 0 : outputDurSec;
+        final long budgetSamples = 48000000L; // 96 MB PCM ceiling
+        final int[] standard = {48000, 44100, 32000, 24000, 22050,
+                16000, 12000, 11025, 8000};
+        while (rate > 8000 && dur * rate * channels > budgetSamples) {
+            int next = 8000;
+            for (int r : standard) {
+                if (r < rate) { next = r; break; }
+            }
+            rate = next;
+        }
+        return new int[]{rate, channels};
+    }
+
+    /** Soft-limit a summed/EQ'd sample (no flat-top clipping). */
+    static short softClamp(double v) {
+        return clampShort(Math.round(LiveDsp.softLimit(v, 32767.0)));
+    }
+
+    /**
+     * Channel conversion weights [target][source] for downmixing.
+     * Layouts assumed: 3=L,R,C  4=L,R,Ls,Rs  5=L,R,C,Ls,Rs
+     * 6=L,R,C,LFE,Ls,Rs (5.1)  7=L,R,C,LFE,Ls,Rs,Cs
+     * 8=L,R,C,LFE,Ls,Rs,Lb,Rb (7.1). Center goes to both sides at
+     * 0.707, surrounds to their side at 0.707, LFE to both at 0.5,
+     * so dialogue/effects are never dropped. Mono upmix duplicates;
+     * stereo-to-mono averages.
+     */
+    static double[][] channelWeights(int inChannels, int targetChannels) {
+        double[][] w = new double[targetChannels][inChannels];
+        if (inChannels == targetChannels) {
+            for (int c = 0; c < inChannels; c++) w[c][c] = 1.0;
+            return w;
+        }
+        if (inChannels == 1) {
+            for (int c = 0; c < targetChannels; c++) w[c][0] = 1.0;
+            return w;
+        }
+        if (targetChannels == 1) {
+            if (inChannels == 2) {
+                w[0][0] = 0.5; w[0][1] = 0.5;
+            } else {
+                // Weighted sum scaled so L/R-only content keeps level.
+                double[][] st = channelWeights(inChannels, 2);
+                for (int c = 0; c < inChannels; c++) {
+                    w[0][c] = (st[0][c] + st[1][c]) / 2.0;
+                }
+            }
+            return w;
+        }
+        if (targetChannels == 2) {
+            // indices: L=0 R=1, then per layout below
+            w[0][0] = 1.0;
+            w[1][1] = 1.0;
+            if (inChannels == 3) {          // L R C
+                w[0][2] = 0.707; w[1][2] = 0.707;
+            } else if (inChannels == 4) {   // L R Ls Rs
+                w[0][2] = 0.707; w[1][3] = 0.707;
+            } else if (inChannels >= 5) {   // L R C [LFE] Ls Rs ...
+                w[0][2] = 0.707; w[1][2] = 0.707;
+                if (inChannels == 5) {
+                    w[0][3] = 0.707; w[1][4] = 0.707;
+                } else {
+                    w[0][3] = 0.5; w[1][3] = 0.5;   // LFE
+                    w[0][4] = 0.707; w[1][5] = 0.707;
+                    if (inChannels == 7) {           // + Cs
+                        w[0][6] = 0.5; w[1][6] = 0.5;
+                    } else if (inChannels >= 8) {    // + Lb Rb
+                        w[0][6] = 0.707; w[1][7] = 0.707;
+                    }
+                }
+            }
+            return w;
+        }
+        // Other target counts: take/duplicate channels in order.
+        for (int c = 0; c < targetChannels; c++) {
+            w[c][Math.min(c, inChannels - 1)] = 1.0;
+        }
+        return w;
+    }
+
+    /**
+     * Resamples and converts channels. Upsampling uses linear
+     * interpolation; downsampling uses a triangular-kernel
+     * (anti-aliased) average over the input span each output
+     * sample covers, so high frequencies do not fold back as
+     * aliasing. Downmixing more than 2 channels includes center,
+     * surrounds and LFE (see {@link #channelWeights}); sums that
+     * exceed full scale are soft-limited, never flat-topped.
      */
     public static Pcm resample(Pcm in, int targetRate, int targetChannels) {
         checkPcm(in);
@@ -599,38 +990,60 @@ public class AudioEngine {
                 Math.round((double) inFrames * targetRate / in.sampleRate));
         short[] out = new short[outFrames * targetChannels];
         double step = (double) in.sampleRate / (double) targetRate;
+        double[][] weights = channelWeights(inChannels, targetChannels);
         float[] interpolated = new float[inChannels];
 
         for (int i = 0; i < outFrames; i++) {
             double pos = i * step;
-            int frame0 = (int) pos;
-            if (frame0 >= inFrames - 1) {
-                frame0 = inFrames - 1;
-                for (int c = 0; c < inChannels; c++) {
-                    interpolated[c] = in.data[frame0 * inChannels + c];
+            if (step > 1.0) {
+                // Anti-aliased downsample: triangular kernel with
+                // half-width = step input frames.
+                int from = Math.max(0, (int) Math.floor(pos - step));
+                int to = Math.min(inFrames - 1, (int) Math.ceil(pos + step));
+                double wSum = 0;
+                for (int c = 0; c < inChannels; c++) interpolated[c] = 0;
+                for (int f = from; f <= to; f++) {
+                    double wgt = 1.0 - Math.abs(f - pos) / step;
+                    if (wgt <= 0) continue;
+                    wSum += wgt;
+                    for (int c = 0; c < inChannels; c++) {
+                        interpolated[c] += in.data[f * inChannels + c] * wgt;
+                    }
+                }
+                if (wSum > 0) {
+                    for (int c = 0; c < inChannels; c++) {
+                        interpolated[c] /= wSum;
+                    }
                 }
             } else {
-                float frac = (float) (pos - frame0);
-                for (int c = 0; c < inChannels; c++) {
-                    float a = in.data[frame0 * inChannels + c];
-                    float b = in.data[(frame0 + 1) * inChannels + c];
-                    interpolated[c] = a + (b - a) * frac;
+                int frame0 = (int) pos;
+                if (frame0 >= inFrames - 1) {
+                    frame0 = inFrames - 1;
+                    for (int c = 0; c < inChannels; c++) {
+                        interpolated[c] = in.data[frame0 * inChannels + c];
+                    }
+                } else {
+                    float frac = (float) (pos - frame0);
+                    for (int c = 0; c < inChannels; c++) {
+                        float a = in.data[frame0 * inChannels + c];
+                        float b = in.data[(frame0 + 1) * inChannels + c];
+                        interpolated[c] = a + (b - a) * frac;
+                    }
                 }
             }
             for (int c = 0; c < targetChannels; c++) {
-                float v;
-                if (targetChannels == 1 && inChannels > 1) {
-                    float sum = 0f;
-                    for (int sc = 0; sc < inChannels; sc++) {
-                        sum += interpolated[sc];
+                double v = 0;
+                double wAbs = 0;
+                for (int sc = 0; sc < inChannels; sc++) {
+                    if (weights[c][sc] != 0) {
+                        v += interpolated[sc] * weights[c][sc];
+                        wAbs += Math.abs(weights[c][sc]);
                     }
-                    v = sum / inChannels;
-                } else if (inChannels == 1) {
-                    v = interpolated[0];
-                } else {
-                    v = interpolated[Math.min(c, inChannels - 1)];
                 }
-                out[i * targetChannels + c] = clampShort(Math.round(v));
+                // Soft-limit only true downmix sums (weights > 1);
+                // a plain rate change must not compress peaks.
+                out[i * targetChannels + c] = wAbs > 1.001
+                        ? softClamp(v) : clampShort(Math.round(v));
             }
         }
         return new Pcm(targetRate, targetChannels, out);
@@ -650,60 +1063,71 @@ public class AudioEngine {
         return new Pcm(in.sampleRate, in.channels, out);
     }
 
-    /** Appends b after a; b is resampled to a's rate/channels first. */
+    /** Appends b after a at the best format of the two
+     *  (see {@link #bestFormat}). */
     public static Pcm concat(Pcm a, Pcm b) {
         checkPcm(a);
         checkPcm(b);
-        Pcm bb = resample(b, a.sampleRate, a.channels);
-        int aSamples = (a.data.length / a.channels) * a.channels;
-        short[] out = new short[aSamples + bb.data.length];
-        System.arraycopy(a.data, 0, out, 0, aSamples);
-        System.arraycopy(bb.data, 0, out, aSamples, bb.data.length);
-        return new Pcm(a.sampleRate, a.channels, out);
+        int[] fmt = bestFormat(new Pcm[]{a, b},
+                a.durationSec() + b.durationSec());
+        Pcm aa = resample(a, fmt[0], fmt[1]);
+        Pcm bb = resample(b, fmt[0], fmt[1]);
+        short[] out = new short[aa.data.length + bb.data.length];
+        System.arraycopy(aa.data, 0, out, 0, aa.data.length);
+        System.arraycopy(bb.data, 0, out, aa.data.length, bb.data.length);
+        return new Pcm(fmt[0], fmt[1], out);
     }
 
     /**
-     * Mixes a and b with per-source volume factors. b is resampled to
-     * a's rate/channels; the result is as long as the longer input and
-     * samples are clamped to 16-bit range.
+     * Mixes a and b with per-source volume factors at the best
+     * format of the two; the result is as long as the longer input.
+     * The sum is accumulated in double precision and soft-limited,
+     * never flat-top clipped, so a following normalize cannot
+     * bake in clipping (same soft limit as live preview).
      */
     public static Pcm mix(Pcm a, Pcm b, double volA, double volB) {
         checkPcm(a);
         checkPcm(b);
         checkFinite(volA, "volA");
         checkFinite(volB, "volB");
-        Pcm bb = resample(b, a.sampleRate, a.channels);
-        int channels = a.channels;
-        int aFrames = a.data.length / channels;
-        int bFrames = bb.data.length / channels;
-        int outFrames = Math.max(aFrames, bFrames);
+        int[] fmt = bestFormat(new Pcm[]{a, b},
+                Math.max(a.durationSec(), b.durationSec()));
+        Pcm aa = resample(a, fmt[0], fmt[1]);
+        Pcm bb = resample(b, fmt[0], fmt[1]);
+        int channels = fmt[1];
+        int outFrames = Math.max(aa.data.length, bb.data.length) / channels;
         short[] out = new short[outFrames * channels];
-        for (int i = 0; i < outFrames * channels; i++) {
-            double va = (i < aFrames * channels) ? a.data[i] * volA : 0.0;
-            double vb = (i < bFrames * channels) ? bb.data[i] * volB : 0.0;
-            out[i] = clampShort(Math.round(va + vb));
+        for (int i = 0; i < out.length; i++) {
+            double va = (i < aa.data.length) ? aa.data[i] * volA : 0.0;
+            double vb = (i < bb.data.length) ? bb.data[i] * volB : 0.0;
+            out[i] = softClamp(va + vb);
         }
-        return new Pcm(a.sampleRate, channels, out);
+        return new Pcm(fmt[0], channels, out);
     }
 
     /**
-     * Inserts ins into base at atSec (clamped to the base length);
-     * ins is resampled to base's rate/channels first.
+     * Inserts ins into base at atSec (clamped to the base length),
+     * splicing it in: base before, inserted audio, base after —
+     * total duration is base + insert. Output is the best format
+     * of the two.
      */
     public static Pcm insert(Pcm base, Pcm ins, double atSec) {
         checkPcm(base);
         checkPcm(ins);
-        Pcm ii = resample(ins, base.sampleRate, base.channels);
-        int channels = base.channels;
-        int baseFrames = base.data.length / channels;
-        int atFrame = clampFrame(atSec, base.sampleRate, baseFrames);
-        short[] out = new short[baseFrames * channels + ii.data.length];
-        System.arraycopy(base.data, 0, out, 0, atFrame * channels);
+        int[] fmt = bestFormat(new Pcm[]{base, ins},
+                base.durationSec() + ins.durationSec());
+        Pcm bb = resample(base, fmt[0], fmt[1]);
+        Pcm ii = resample(ins, fmt[0], fmt[1]);
+        int channels = fmt[1];
+        int baseFrames = bb.data.length / channels;
+        int atFrame = clampFrame(atSec, fmt[0], baseFrames);
+        short[] out = new short[bb.data.length + ii.data.length];
+        System.arraycopy(bb.data, 0, out, 0, atFrame * channels);
         System.arraycopy(ii.data, 0, out, atFrame * channels, ii.data.length);
-        System.arraycopy(base.data, atFrame * channels, out,
+        System.arraycopy(bb.data, atFrame * channels, out,
                 atFrame * channels + ii.data.length,
                 (baseFrames - atFrame) * channels);
-        return new Pcm(base.sampleRate, channels, out);
+        return new Pcm(fmt[0], channels, out);
     }
 
     /** Multiplies every sample by factor, clamped to 16-bit range. */
@@ -714,6 +1138,24 @@ public class AudioEngine {
         short[] out = new short[samples];
         for (int i = 0; i < samples; i++) {
             out[i] = clampShort(Math.round(in.data[i] * factor));
+        }
+        return new Pcm(in.sampleRate, in.channels, out);
+    }
+
+    /**
+     * Gain with a soft limiter instead of hard clipping (Volume
+     * Booster): factor &lt; 1 reduces, &gt; 1 boosts, peaks approach
+     * full scale smoothly and never flat-top. Same softLimit the
+     * live preview applies, so preview and export match.
+     */
+    public static Pcm gainSoftLimit(Pcm in, double factor) {
+        checkPcm(in);
+        checkFinite(factor, "factor");
+        int samples = (in.data.length / in.channels) * in.channels;
+        short[] out = new short[samples];
+        for (int i = 0; i < samples; i++) {
+            out[i] = clampShort(Math.round(
+                    LiveDsp.softLimit(in.data[i] * factor, 32767.0)));
         }
         return new Pcm(in.sampleRate, in.channels, out);
     }
@@ -782,8 +1224,44 @@ public class AudioEngine {
     }
 
     /**
-     * Appends b after a with a linear crossfade over the overlap:
-     * b is resampled to a's rate/channels, the result is
+     * Normalize with the boost capped at {@code maxGain} (linear):
+     * quiet material is lifted at most that much, so hiss in a
+     * near-silent recording is not re-amplified to full scale.
+     * Reducing an over-target peak is never capped.
+     */
+    public static Pcm normalizeCapped(Pcm in, double targetPeak,
+                                      double maxGain) {
+        checkPcm(in);
+        checkFinite(targetPeak, "targetPeak");
+        double target = Math.max(0.1, Math.min(1.0, targetPeak));
+        int currentPeak = peak(in);
+        if (currentPeak == 0) {
+            return copyPcm(in);
+        }
+        double gain = target * 32767.0 / currentPeak;
+        if (gain > 1.0 && maxGain > 0 && !Double.isNaN(maxGain)) {
+            gain = Math.min(gain, maxGain);
+        }
+        return gain(in, gain);
+    }
+
+    /**
+     * Noise-clean then normalize measured on the cleaned (post-gate)
+     * signal, with the boost capped: +20 dB normally, only +6 dB
+     * when the whole recording was so quiet the gate was bypassed
+     * (likely just hiss — do not amplify it to full scale).
+     */
+    public static Pcm noiseCleanNormalize(Pcm in, double strength,
+                                          double targetPeak) {
+        double threshold = noiseGateThreshold(in, strength);
+        Pcm cleaned = noiseClean(in, strength);
+        return normalizeCapped(cleaned, targetPeak,
+                threshold < 0 ? 2.0 : 10.0);
+    }
+
+    /**
+     * Appends b after a with a linear crossfade over the overlap
+     * at the best format of the two: the result is
      * a + b - crossfade long, and inside the overlap a fades out
      * while b fades in (gains sum to 1). The crossfade length is
      * clamped to the shorter input; 0 (or negative/NaN) is a plain
@@ -792,14 +1270,25 @@ public class AudioEngine {
     public static Pcm crossfadeConcat(Pcm a, Pcm b, double crossfadeSec) {
         checkPcm(a);
         checkPcm(b);
-        Pcm bb = resample(b, a.sampleRate, a.channels);
+        int[] fmt = bestFormat(new Pcm[]{a, b},
+                a.durationSec() + b.durationSec());
+        return crossfadeConcatFmt(resample(a, fmt[0], fmt[1]),
+                resample(b, fmt[0], fmt[1]), crossfadeSec);
+    }
+
+    /** Crossfade join of two PCMs already at the same format. */
+    private static Pcm crossfadeConcatFmt(Pcm a, Pcm b,
+                                          double crossfadeSec) {
         int channels = a.channels;
         int aFrames = a.data.length / channels;
-        int bFrames = bb.data.length / channels;
+        int bFrames = b.data.length / channels;
         int overlap = clampSecToFrames(crossfadeSec, a.sampleRate,
                 Math.min(aFrames, bFrames));
         if (overlap == 0) {
-            return concat(a, bb);
+            short[] out = new short[a.data.length + b.data.length];
+            System.arraycopy(a.data, 0, out, 0, a.data.length);
+            System.arraycopy(b.data, 0, out, a.data.length, b.data.length);
+            return new Pcm(a.sampleRate, channels, out);
         }
         int outFrames = aFrames + bFrames - overlap;
         short[] out = new short[outFrames * channels];
@@ -809,20 +1298,21 @@ public class AudioEngine {
             double t = (i + 1.0) / (overlap + 1.0);
             for (int c = 0; c < channels; c++) {
                 double va = a.data[(overlapStart + i) * channels + c] * (1.0 - t);
-                double vb = bb.data[i * channels + c] * t;
+                double vb = b.data[i * channels + c] * t;
                 out[(overlapStart + i) * channels + c] =
                         clampShort(Math.round(va + vb));
             }
         }
-        System.arraycopy(bb.data, overlap * channels, out,
+        System.arraycopy(b.data, overlap * channels, out,
                 aFrames * channels, (bFrames - overlap) * channels);
         return new Pcm(a.sampleRate, channels, out);
     }
 
     /**
-     * Joins parts in order, crossfading each join by
-     * {@code crossfadeSec} (see {@link #crossfadeConcat}). A single
-     * part is returned as a copy.
+     * Joins parts in order at the best format of all parts,
+     * crossfading each join by {@code crossfadeSec} (clamped per
+     * join to the shorter side, exactly as preview computes it).
+     * A single part is returned as a copy.
      *
      * @throws IllegalArgumentException if parts is null or empty.
      */
@@ -830,21 +1320,28 @@ public class AudioEngine {
         if (parts == null || parts.length == 0) {
             throw new IllegalArgumentException(Strings.t("គ្មានសម្លេងសម្រាប់ភ្ជាប់ទេ។"));
         }
-        checkPcm(parts[0]);
-        Pcm result = copyPcm(parts[0]);
+        for (Pcm part : parts) checkPcm(part);
+        if (parts.length == 1) {
+            return copyPcm(parts[0]);
+        }
+        double totalDur = 0;
+        for (Pcm part : parts) totalDur += part.durationSec();
+        int[] fmt = bestFormat(parts, totalDur);
+        Pcm result = resample(parts[0], fmt[0], fmt[1]);
         for (int i = 1; i < parts.length; i++) {
-            result = crossfadeConcat(result, parts[i], crossfadeSec);
+            result = crossfadeConcatFmt(result,
+                    resample(parts[i], fmt[0], fmt[1]), crossfadeSec);
         }
         return result;
     }
 
     /**
      * Mixes b over a starting {@code delaySec} after a starts, with
-     * per-source volume factors. b is resampled to a's
-     * rate/channels; the result is long enough to cover both, and
-     * samples are clamped to 16-bit range. The delay is clamped to
-     * &gt;= 0 (negative or NaN delay means b starts together with a;
-     * b never starts before a).
+     * per-source volume factors, at the best format of the two.
+     * The result is long enough to cover both; the sum is
+     * soft-limited, never flat-top clipped. The delay is clamped
+     * to &gt;= 0 (negative or NaN delay means b starts together
+     * with a; b never starts before a).
      */
     public static Pcm mixDelayed(Pcm a, Pcm b, double volA, double volB,
                                  double delaySec) {
@@ -855,41 +1352,44 @@ public class AudioEngine {
         if (Double.isInfinite(delaySec)) {
             throw new IllegalArgumentException("delaySec must be a finite number.");
         }
-        Pcm bb = resample(b, a.sampleRate, a.channels);
-        int channels = a.channels;
-        int aFrames = a.data.length / channels;
+        double delay = (Double.isNaN(delaySec) || delaySec <= 0)
+                ? 0.0 : delaySec;
+        int[] fmt = bestFormat(new Pcm[]{a, b},
+                Math.max(a.durationSec(), delay + b.durationSec()));
+        Pcm aa = resample(a, fmt[0], fmt[1]);
+        Pcm bb = resample(b, fmt[0], fmt[1]);
+        int channels = fmt[1];
+        int aFrames = aa.data.length / channels;
         int bFrames = bb.data.length / channels;
-        long delayFrames = (Double.isNaN(delaySec) || delaySec <= 0)
-                ? 0L : Math.round(delaySec * a.sampleRate);
+        long delayFrames = Math.round(delay * fmt[0]);
         long outFramesLong = Math.max((long) aFrames, delayFrames + bFrames);
         if (outFramesLong > (Integer.MAX_VALUE - 8) / channels) {
             throw new IllegalArgumentException(Strings.t("សម្លេងវែងពេក។"));
         }
         int outFrames = (int) outFramesLong;
-        int delay = (int) delayFrames;
+        int delayF = (int) delayFrames;
         short[] out = new short[outFrames * channels];
         for (int f = 0; f < outFrames; f++) {
             for (int c = 0; c < channels; c++) {
                 double v = 0.0;
                 if (f < aFrames) {
-                    v += a.data[f * channels + c] * volA;
+                    v += aa.data[f * channels + c] * volA;
                 }
-                int bf = f - delay;
+                int bf = f - delayF;
                 if (bf >= 0 && bf < bFrames) {
                     v += bb.data[bf * channels + c] * volB;
                 }
-                out[f * channels + c] = clampShort(Math.round(v));
+                out[f * channels + c] = softClamp(v);
             }
         }
-        return new Pcm(a.sampleRate, channels, out);
+        return new Pcm(fmt[0], channels, out);
     }
 
     /**
      * Mixes any number of tracks, each scaled by its volume in
-     * {@code vols}. The first track defines the sample rate and
-     * channel count; the others are resampled to match. The result
-     * is as long as the longest track, with samples clamped to
-     * 16-bit range.
+     * {@code vols}, at the best format of all tracks. The result
+     * is as long as the longest track; the sum is accumulated in
+     * double precision and soft-limited, never flat-top clipped.
      *
      * @throws IllegalArgumentException if tracks is null/empty or
      *         vols does not have exactly one entry per track.
@@ -902,20 +1402,20 @@ public class AudioEngine {
             throw new IllegalArgumentException(
                     Strings.t("ចំនួនកម្រិតសម្លេងមិនត្រូវនឹងចំនួនសម្លេងទេ។"));
         }
-        checkPcm(tracks[0]);
-        int channels = tracks[0].channels;
-        Pcm[] prepared = new Pcm[tracks.length];
-        prepared[0] = tracks[0];
-        int outFrames = tracks[0].data.length / channels;
+        double maxDur = 0;
         for (int i = 0; i < tracks.length; i++) {
+            checkPcm(tracks[i]);
             checkFinite(vols[i], "vols[" + i + "]");
-            if (i > 0) {
-                checkPcm(tracks[i]);
-                prepared[i] = resample(tracks[i],
-                        tracks[0].sampleRate, channels);
-                outFrames = Math.max(outFrames,
-                        prepared[i].data.length / channels);
-            }
+            maxDur = Math.max(maxDur, tracks[i].durationSec());
+        }
+        int[] fmt = bestFormat(tracks, maxDur);
+        int channels = fmt[1];
+        Pcm[] prepared = new Pcm[tracks.length];
+        int outFrames = 0;
+        for (int i = 0; i < tracks.length; i++) {
+            prepared[i] = resample(tracks[i], fmt[0], channels);
+            outFrames = Math.max(outFrames,
+                    prepared[i].data.length / channels);
         }
         short[] out = new short[outFrames * channels];
         // Accumulate in chunks so long multi-track mixes do not need
@@ -936,10 +1436,10 @@ public class AudioEngine {
                 }
             }
             for (int i = 0; i < len; i++) {
-                out[start + i] = clampShort(Math.round(acc[i]));
+                out[start + i] = softClamp(acc[i]);
             }
         }
-        return new Pcm(tracks[0].sampleRate, channels, out);
+        return new Pcm(fmt[0], channels, out);
     }
 
     /**
@@ -1011,6 +1511,65 @@ public class AudioEngine {
         return noiseClean(in, 0.5);
     }
 
+    private static double gateThresholdFromWindows(double[] rms,
+            double overallRms, double thresholdMult, double minThreshold,
+            double thresholdCap) {
+        double[] sorted = Arrays.copyOf(rms, rms.length);
+        Arrays.sort(sorted);
+        double noiseFloor = sorted[(int) (0.20 * (rms.length - 1))];
+        double threshold = Math.max(minThreshold, noiseFloor * thresholdMult);
+        return Math.min(threshold, overallRms * thresholdCap);
+    }
+
+    /**
+     * The exact adaptive gate threshold {@link #noiseClean} will use
+     * for this audio/strength, measured without modifying anything
+     * (live preview uses it so preview gating matches export).
+     * Returns -1 when the whole recording is very quiet and the
+     * gate is bypassed.
+     */
+    public static double noiseGateThreshold(Pcm in, double strength) {
+        checkPcm(in);
+        double s = Double.isNaN(strength) ? 0.5
+                : Math.max(0.0, Math.min(1.0, strength));
+        double thresholdMult = 2.5 + (s - 0.5) * 2.0;
+        double minThreshold = 120.0 + (s - 0.5) * 120.0;
+        double thresholdCap = 0.6 + (s - 0.5) * 0.4;
+        int channels = in.channels;
+        int frames = in.data.length / channels;
+        if (frames == 0) return -1;
+        double rc = 1.0 / (2.0 * Math.PI * 80.0);
+        double dt = 1.0 / in.sampleRate;
+        double alpha = rc / (rc + dt);
+        double[] prevIn = new double[channels];
+        double[] prevOut = new double[channels];
+        int windowFrames = Math.max(64, in.sampleRate / 50);
+        int windows = (frames + windowFrames - 1) / windowFrames;
+        double[] rms = new double[windows];
+        double totalSquare = 0.0;
+        for (int w = 0; w < windows; w++) {
+            int start = w * windowFrames;
+            int end = Math.min(frames, start + windowFrames);
+            double sum = 0.0;
+            for (int f = start; f < end; f++) {
+                for (int c = 0; c < channels; c++) {
+                    double x = in.data[f * channels + c];
+                    double y = alpha * (prevOut[c] + x - prevIn[c]);
+                    prevIn[c] = x;
+                    prevOut[c] = y;
+                    sum += y * y;
+                }
+            }
+            int count = (end - start) * channels;
+            rms[w] = (count > 0) ? Math.sqrt(sum / count) : 0.0;
+            totalSquare += sum;
+        }
+        double overallRms = Math.sqrt(totalSquare / (frames * (double) channels));
+        if (overallRms < 200.0) return -1;
+        return gateThresholdFromWindows(rms, overallRms,
+                thresholdMult, minThreshold, thresholdCap);
+    }
+
     /**
      * {@link #noiseClean(Pcm)} with adjustable strength, clamped to
      * 0..1 (NaN means the default 0.5). Stronger means a higher gate
@@ -1078,11 +1637,8 @@ public class AudioEngine {
             return new Pcm(in.sampleRate, channels, out);
         }
 
-        double[] sorted = Arrays.copyOf(rms, windows);
-        Arrays.sort(sorted);
-        double noiseFloor = sorted[(int) (0.20 * (windows - 1))];
-        double threshold = Math.max(minThreshold, noiseFloor * thresholdMult);
-        threshold = Math.min(threshold, overallRms * thresholdCap);
+        double threshold = gateThresholdFromWindows(rms, overallRms,
+                thresholdMult, minThreshold, thresholdCap);
 
         // Gate open/closed per window, dilated by 2 windows each side
         // so word onsets/tails are not chopped.
@@ -1150,10 +1706,12 @@ public class AudioEngine {
         if (allZero || frames == 0) {
             return copyPcm(in);
         }
-        // Coefficients per band; null = band skipped (0 dB).
+        // Coefficients per band; null = band skipped (0 dB, or the
+        // band is at/above Nyquist for this sample rate — boosting
+        // a clamped-down frequency instead would be a lie).
         double[][] coeff = new double[5][];
         for (int b = 0; b < 5; b++) {
-            if (gains[b] != 0.0) {
+            if (gains[b] != 0.0 && freqs[b] < in.sampleRate / 2.0) {
                 coeff[b] = biquadCoefficients(b, freqs[b], gains[b],
                         in.sampleRate);
             }
@@ -1181,7 +1739,9 @@ public class AudioEngine {
                     state[c][s + 2] = y;
                     v = y;
                 }
-                out[idx] = clampShort(Math.round(v));
+                // Soft-limit like live preview: EQ boost never
+                // flat-tops before a following normalize.
+                out[idx] = softClamp(v);
             }
         }
         return new Pcm(in.sampleRate, channels, out);
@@ -1484,7 +2044,7 @@ public class AudioEngine {
     }
 
 
-    /** AI Mastering analysis + chosen settings (on-device algorithm). */
+    /** Sound Mastering Auto analysis + chosen settings (on-device algorithm). */
     public static class AiMaster {
         public double loudnessDb, peakDb, dynamicRangeDb;
         public double bassPct, midPct, treblePct, stereoWidth;
@@ -1494,7 +2054,7 @@ public class AudioEngine {
     }
 
     /**
-     * On-device AI mastering analysis: measures loudness, peak,
+     * On-device Sound Mastering Auto analysis: measures loudness, peak,
      * dynamic range (crest), spectral balance (one-pole low/high
      * split at ~200 Hz / ~4 kHz) and stereo width (side/mid RMS),
      * then chooses preset + settings. No internet/server.
@@ -1536,25 +2096,35 @@ public class AudioEngine {
         a.stereoWidth = (ch < 2 || eMidCh <= 0) ? 0
                 : Math.sqrt(eSide / eMidCh);
 
-        // Decision rules.
+        // Decision rules. Silence / near-silence is never "Loud":
+        // there is nothing to master, keep settings gentle.
+        boolean silent = a.loudnessDb < -50 || a.peakDb < -40;
         boolean quiet = a.loudnessDb < -20;
         boolean dynamic = a.dynamicRangeDb > 18;
         boolean bassHeavy = a.bassPct > 55, bassWeak = a.bassPct < 18;
         boolean dull = a.treblePct < 8, harsh = a.treblePct > 35;
-        if (quiet && !dynamic) { a.preset = 0; a.targetDb = -11; }
+        if (silent) { a.preset = 1; a.targetDb = -14; }
+        else if (harsh) { a.preset = 1; a.targetDb = -13; }
+        else if (quiet && !dynamic) { a.preset = 0; a.targetDb = -11; }
+        else if (dull) { a.preset = 1; a.targetDb = -13; }
         else if (bassWeak && !bassHeavy) { a.preset = 3; a.targetDb = -12; }
-        else if (dull || harsh) { a.preset = 1; a.targetDb = -13; }
         else if (dynamic) { a.preset = 2; a.targetDb = -15; }
         else { a.preset = 1; a.targetDb = -13; }
         a.ceilingDb = a.peakDb > -1.5 ? -1.5 : -1.0;
-        a.bassDb = bassHeavy ? -3 : bassWeak ? 3.5 : 1;
-        a.trebleDb = harsh ? -2.5 : dull ? 3.5 : 1.5;
-        if (ch < 2) a.width = 1.0;
+        // Tone moves AWAY from the measured imbalance: bass-heavy
+        // cuts bass, treble-heavy cuts treble (never adds more).
+        // Values land on the 0.5 dB slider grid, so applying them
+        // to the sliders changes nothing (no rounding shift).
+        a.bassDb = silent ? 0 : roundHalf(clampVal(
+                (30.0 - a.bassPct) * 0.15, -4.0, 4.0));
+        a.trebleDb = silent ? 0 : roundHalf(clampVal(
+                (18.0 - a.treblePct) * 0.15, -4.0, 4.0));
+        if (ch < 2 || silent) a.width = 1.0;
         else if (a.stereoWidth < 0.25) a.width = 1.3;
         else if (a.stereoWidth > 0.85) a.width = 0.9;
         else a.width = 1.1;
-        a.comp = dynamic ? 0.75 : quiet ? 0.55 : 0.45;
-        a.deEss = harsh ? 0.7 : 0.3;
+        a.comp = silent ? 0.3 : dynamic ? 0.75 : quiet ? 0.55 : 0.45;
+        a.deEss = silent ? 0.2 : harsh ? 0.7 : 0.3;
         return a;
     }
 
@@ -1575,179 +2145,163 @@ public class AudioEngine {
     }
 
     /**
-     * Sound Mastering chain (v1.16): high-pass 30 Hz -> 5-band EQ
-     * -> de-esser (dynamic HF above ~5 kHz) -> stereo width ->
-     * compressor (threshold/ratio envelope, comp 0..1) ->
-     * loudness toward target (LUFS approx, default -14) ->
-     * limiter ceiling. Never clips above ceiling.
+     * Measured mastering plan: the loudness gain + post-limiter
+     * correction that make THIS file hit the target loudness
+     * without exceeding the ceiling. Preview and export both use
+     * the plan, so what is heard is what is saved. There is no
+     * separate peak-normalize step to defeat target/ceiling.
+     */
+    public static class MasterPlan {
+        public double gainDb;        // loudness gain before knee/limiter
+        public double correctionDb;  // after limiter, ceiling-limited
+        public double preRmsDb;      // measured pre-loudness RMS
+        public double finalRmsDb;    // measured after gain+knee+limiter
+        public double finalPeakDb;
+    }
+
+    private static LiveDsp.Params masterParams(double bassDb,
+            double trebleDb, double width, double ceilingDb,
+            double comp, double deEss) {
+        LiveDsp.Params p = new LiveDsp.Params();
+        p.masterOn = true;
+        p.masterBassDb = clampDb(bassDb);
+        p.masterTrebDb = clampDb(trebleDb);
+        p.masterWidth = Double.isNaN(width) ? 1.0
+                : Math.max(0.0, Math.min(2.0, width));
+        p.masterCeilingDb = Double.isNaN(ceilingDb) ? -1.0
+                : Math.max(-6.0, Math.min(0.0, ceilingDb));
+        p.masterComp = Double.isNaN(comp) ? 0
+                : Math.max(0.0, Math.min(1.0, comp));
+        p.masterDeEss = Double.isNaN(deEss) ? 0
+                : Math.max(0.0, Math.min(1.0, deEss));
+        p.abMatch = false;
+        return p;
+    }
+
+    /** Run the mastering Engine over in, accumulating RMS/peak.
+     *  If out != null, also write the processed samples there.
+     *  Returns {rmsDb, peakDb}. No full-length copies: blocks only. */
+    private static double[] masterPass(Pcm in, LiveDsp.Params p,
+                                       short[] out) {
+        int ch = Math.max(1, Math.min(2, in.channels));
+        int frames = in.data.length / in.channels;
+        LiveDsp.Engine engine = new LiveDsp.Engine(in.sampleRate, ch);
+        engine.reset(p);
+        final int blockFrames = 8192;
+        double[] block = new double[blockFrames * ch];
+        double sumSq = 0, peak = 0;
+        long count = 0;
+        for (int start = 0; start < frames; start += blockFrames) {
+            int n = Math.min(blockFrames, frames - start);
+            for (int f = 0; f < n; f++)
+                for (int c = 0; c < ch; c++)
+                    block[f * ch + c] =
+                            in.data[(start + f) * in.channels + c];
+            engine.processDouble(block, n, p);
+            for (int i = 0; i < n * ch; i++) {
+                double v = block[i];
+                sumSq += v * v;
+                peak = Math.max(peak, Math.abs(v));
+                count++;
+                if (out != null) {
+                    int f = i / ch, c = i % ch;
+                    out[(start + f) * in.channels + c] =
+                            clampShort(Math.round(v));
+                }
+            }
+        }
+        double rmsDb = count == 0 || sumSq <= 0 ? -120.0
+                : 20.0 * Math.log10(Math.sqrt(sumSq / count) / 32768.0);
+        double peakDb = peak <= 0 ? -120.0
+                : 20.0 * Math.log10(peak / 32768.0);
+        return new double[]{rmsDb, peakDb};
+    }
+
+    /**
+     * Measure the plan for this audio: pass 1 measures the
+     * pre-loudness RMS after HP/EQ/width/de-esser/compressor,
+     * gain = target - that RMS; pass 2 measures the result after
+     * soft knee + limiter and sets a correction that closes the
+     * remaining loudness gap but never pushes peak over ceiling.
+     */
+    public static MasterPlan masteringPlan(Pcm in, double bassDb,
+            double trebleDb, double width, double loudnessTargetDb,
+            double ceilingDb, double comp, double deEss) {
+        checkPcm(in);
+        MasterPlan plan = new MasterPlan();
+        double target = Double.isNaN(loudnessTargetDb) ? -14.0
+                : Math.max(-24.0, Math.min(-6.0, loudnessTargetDb));
+        double ceil = Double.isNaN(ceilingDb) ? -1.0
+                : Math.max(-6.0, Math.min(0.0, ceilingDb));
+        if (in.data.length == 0) {
+            plan.preRmsDb = plan.finalRmsDb = plan.finalPeakDb = -120;
+            return plan;
+        }
+        LiveDsp.Params p = masterParams(bassDb, trebleDb, width,
+                ceilingDb, comp, deEss);
+        p.masterMeasurePre = true;
+        double[] pre = masterPass(in, p, null);
+        plan.preRmsDb = pre[0];
+        if (pre[0] < -70.0) { // silence: no gain games
+            plan.gainDb = 0;
+            plan.correctionDb = 0;
+            plan.finalRmsDb = pre[0];
+            plan.finalPeakDb = pre[1];
+            return plan;
+        }
+        plan.gainDb = Math.max(-24.0, Math.min(24.0, target - pre[0]));
+        p.masterMeasurePre = false;
+        p.masterGainDb = plan.gainDb;
+        p.masterCorrectionDb = 0;
+        double[] fin = masterPass(in, p, null);
+        plan.finalRmsDb = fin[0];
+        plan.finalPeakDb = fin[1];
+        double want = target - fin[0];
+        double headroom = ceil - fin[1];
+        plan.correctionDb = Math.max(-3.0,
+                Math.min(6.0, Math.min(want, headroom)));
+        if (Math.abs(plan.correctionDb) < 0.05) plan.correctionDb = 0;
+        return plan;
+    }
+
+    /**
+     * Sound Mastering chain: high-pass 30 Hz -> 5-band tone EQ ->
+     * stereo width -> de-esser -> compressor -> measured loudness
+     * gain toward target (LUFS approx, default -14) -> soft knee
+     * -> limiter -> correction -> ceiling clamp. Runs the same
+     * LiveDsp.Engine as the live preview with the measured plan,
+     * so preview = export. Never exceeds ceiling; input unchanged;
+     * only one output copy is allocated.
      */
     public static Pcm soundMastering(Pcm in, double bassDb, double trebleDb,
                                 double width, double loudnessTargetDb,
                                 double ceilingDb, double comp, double deEss) {
         checkPcm(in);
         if (in.data.length == 0) return copyPcm(in);
-        int ch0 = Math.max(1, in.channels);
-        double sr0 = Math.max(8000, in.sampleRate);
-        // High-pass 30 Hz (rumble removal), one-pole per channel.
-        double hpA = 1.0 / (1.0 + 2.0 * Math.PI * 30.0 / sr0);
-        short[] hp = new short[in.data.length];
-        double[] prevIn = new double[ch0], prevOut = new double[ch0];
-        for (int i = 0; i < in.data.length; i++) {
-            int c = i % ch0;
-            double x = in.data[i];
-            double y = hpA * (prevOut[c] + x - prevIn[c]);
-            prevIn[c] = x; prevOut[c] = y;
-            hp[i] = clampShort(Math.round(y));
-        }
-        Pcm cleaned = new Pcm(in.sampleRate, in.channels, hp);
-        Pcm eq = masteringCore(cleaned, bassDb, trebleDb, width,
+        MasterPlan plan = masteringPlan(in, bassDb, trebleDb, width,
                 loudnessTargetDb, ceilingDb, comp, deEss);
-        return eq;
+        LiveDsp.Params p = masterParams(bassDb, trebleDb, width,
+                ceilingDb, comp, deEss);
+        p.masterGainDb = plan.gainDb;
+        p.masterCorrectionDb = plan.correctionDb;
+        int samples = (in.data.length / in.channels) * in.channels;
+        short[] out = new short[samples];
+        if (in.channels > 2) {
+            // Engine is mono/stereo; extra channels pass through
+            // unprocessed rather than being dropped silently here.
+            System.arraycopy(in.data, 0, out, 0, samples);
+        }
+        masterPass(in, p, out);
+        return new Pcm(in.sampleRate, in.channels, out);
     }
 
-    private static Pcm masteringCore(Pcm in, double bassDb, double trebleDb,
-                                double width, double loudnessTargetDb,
-                                double ceilingDb, double compAmt,
-                                double deEssAmt) {
-        checkPcm(in);
-        double bass = clampDb(bassDb), treb = clampDb(trebleDb);
-        double w = Double.isNaN(width) ? 1.0 : Math.max(0.0, Math.min(2.0, width));
-        double target = Double.isNaN(loudnessTargetDb) ? -14.0
-                : Math.max(-24.0, Math.min(-6.0, loudnessTargetDb));
-        double ceil = Double.isNaN(ceilingDb) ? -1.0
-                : Math.max(-6.0, Math.min(0.0, ceilingDb));
-        if (in.data.length == 0) return copyPcm(in);
 
-        // 1) Tone EQ via existing 5-band equalizer (bass = 60+230,
-        //    treble = 3.6k+14k shelves).
-        Pcm p = equalizer(in, new double[]{bass, bass * 0.6, 0, treb * 0.6, treb});
+    private static double clampVal(double v, double lo, double hi) {
+        return Double.isNaN(v) ? lo : Math.max(lo, Math.min(hi, v));
+    }
 
-        // 2) Stereo width (mid/side).
-        int ch = p.channels;
-        short[] data = Arrays.copyOf(p.data, p.data.length);
-        if (ch == 2 && w != 1.0) {
-            for (int i = 0; i + 1 < data.length; i += 2) {
-                double l = data[i], r = data[i + 1];
-                double mid = (l + r) / 2.0, side = (l - r) / 2.0 * w;
-                data[i] = clampShort(Math.round(mid + side));
-                data[i + 1] = clampShort(Math.round(mid - side));
-            }
-        }
-        p = new Pcm(p.sampleRate, ch, data);
-
-        // 2b) De-esser: dynamic reduction of HF above ~5 kHz.
-        double de = Double.isNaN(deEssAmt) ? 0
-                : Math.max(0, Math.min(1, deEssAmt));
-        if (de > 0) {
-            double sr = Math.max(8000, p.sampleRate);
-            double aLp = 1 - Math.exp(-2 * Math.PI * 5000.0 / sr);
-            double[] lp = new double[ch];
-            double env = 0;
-            double atk = Math.exp(-1.0 / Math.max(1, sr * 0.001));
-            double rel = Math.exp(-1.0 / Math.max(1, sr * 0.08));
-            short[] outD = new short[p.data.length];
-            int fr = p.data.length / ch;
-            for (int f = 0; f < fr; f++) {
-                double hfPeak = 0;
-                double[] hf = new double[ch];
-                for (int c = 0; c < ch; c++) {
-                    double x = p.data[f * ch + c];
-                    lp[c] += aLp * (x - lp[c]);
-                    hf[c] = x - lp[c];
-                    hfPeak = Math.max(hfPeak, Math.abs(hf[c]));
-                }
-                env = hfPeak > env ? atk * env + (1 - atk) * hfPeak
-                        : rel * env + (1 - rel) * hfPeak;
-                double thresh = 32768.0 * Math.pow(10, -18.0 / 20.0);
-                double red = env > thresh
-                        ? Math.max(0.25, 1 - de * 0.75 * (1 - thresh / env))
-                        : 1.0;
-                for (int c = 0; c < ch; c++)
-                    outD[f * ch + c] = clampShort(Math.round(
-                            p.data[f * ch + c] - hf[c] * (1 - red)));
-            }
-            p = new Pcm(p.sampleRate, ch, outD);
-        }
-
-        // 2c) Compressor: threshold -18 dB, ratio 1..4 by compAmt.
-        double compA = Double.isNaN(compAmt) ? 0
-                : Math.max(0, Math.min(1, compAmt));
-        if (compA > 0) {
-            double sr = Math.max(8000, p.sampleRate);
-            double ratio = 1 + 3 * compA;
-            double threshDb = -18.0;
-            double envDb = -120;
-            double atkC = Math.exp(-1.0 / Math.max(1, sr * 0.003));
-            double relC = Math.exp(-1.0 / Math.max(1, sr * 0.15));
-            short[] outC = new short[p.data.length];
-            int fr = p.data.length / ch;
-            for (int f = 0; f < fr; f++) {
-                double peak = 0;
-                for (int c = 0; c < ch; c++)
-                    peak = Math.max(peak, Math.abs(p.data[f * ch + c]));
-                double peakDb = peak <= 0 ? -120
-                        : 20 * Math.log10(peak / 32768.0);
-                double coef = peakDb > envDb ? atkC : relC;
-                envDb = coef * envDb + (1 - coef) * peakDb;
-                double grDb = envDb > threshDb
-                        ? -(envDb - threshDb) * (1 - 1 / ratio) : 0;
-                double g = Math.pow(10, grDb / 20.0);
-                for (int c = 0; c < ch; c++)
-                    outC[f * ch + c] = clampShort(Math.round(
-                            p.data[f * ch + c] * g));
-            }
-            p = new Pcm(p.sampleRate, ch, outC);
-        }
-
-        // 3) Loudness toward target (LUFS approx) + soft knee.
-        double rms = rmsDbfs(p);
-        if (rms > -119.0) {
-            double wantDb = target - rms;
-            // Compress: apply full gain up to +12 dB, half beyond.
-            double gainDb = wantDb > 12 ? 12 + (wantDb - 12) * 0.5
-                    : wantDb < -12 ? -12 + (wantDb + 12) * 0.5 : wantDb;
-            double g = Math.pow(10.0, gainDb / 20.0);
-            // Soft-knee per-sample compression above -12 dBFS so
-            // loud parts are tamed before the limiter.
-            double knee = 32768.0 * Math.pow(10.0, -12.0 / 20.0);
-            short[] out = new short[p.data.length];
-            for (int i = 0; i < p.data.length; i++) {
-                double v = p.data[i] * g;
-                double a = Math.abs(v);
-                if (a > knee) {
-                    double over = a - knee;
-                    double comp = knee + over / (1.0 + over / (32768.0 - knee) * 3.0);
-                    v = Math.signum(v) * comp;
-                }
-                out[i] = clampShort(Math.round(v));
-            }
-            p = new Pcm(p.sampleRate, ch, out);
-        }
-
-        // 4) Limiter: envelope gain reduction, ceiling enforced.
-        double ceilLin = 32767.0 * Math.pow(10.0, ceil / 20.0);
-        int frames = p.data.length / ch;
-        double env = 1.0;
-        double attack = Math.exp(-1.0 / Math.max(1.0, p.sampleRate * 0.001));
-        double release = Math.exp(-1.0 / Math.max(1.0, p.sampleRate * 0.1));
-        short[] out = new short[p.data.length];
-        for (int f = 0; f < frames; f++) {
-            double framePeak = 0;
-            for (int c = 0; c < ch; c++) {
-                framePeak = Math.max(framePeak, Math.abs(p.data[f * ch + c]));
-            }
-            double need = framePeak > ceilLin ? ceilLin / framePeak : 1.0;
-            if (need < env) env = attack * env + (1 - attack) * need;
-            else env = release * env + (1 - release) * need;
-            if (env > 1.0) env = 1.0;
-            for (int c = 0; c < ch; c++) {
-                double v = p.data[f * ch + c] * env;
-                if (v > ceilLin) v = ceilLin;
-                if (v < -ceilLin) v = -ceilLin;
-                out[f * ch + c] = clampShort(Math.round(v));
-            }
-        }
-        return new Pcm(p.sampleRate, ch, out);
+    private static double roundHalf(double v) {
+        return Math.round(v * 2.0) / 2.0;
     }
 
     private static double clampDb(double v) {

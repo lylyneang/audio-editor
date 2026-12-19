@@ -24,37 +24,97 @@ import com.google.android.ump.ConsentRequestParameters;
 import com.google.android.ump.FormError;
 import com.google.android.ump.UserMessagingPlatform;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
- * Real Google AdMob ads (v1.12): top banner, interstitial
- * before work screens, rewarded for Watch Ads -> PRO 24h.
- * UMP consent is requested first; ads load only when consent
- * allows (canRequestAds). Test IDs until Lyly's real IDs
- * are put in AdsConfig. PRO users never see ads: callers
- * gate every placement through MainActivity.isPro().
+ * Google AdMob ads: top banner, interstitial (frequency
+ * capped by caller), rewarded for Watch Ads -> PRO 24h
+ * (PRO = no ads only; all features are free).
+ *
+ * UMP consent: requested first; ads load only when consent
+ * allows (canRequestAds). A refusal does NOT kill ads for
+ * the whole session: init() can be retried (throttled), and
+ * the privacy-options form can be reopened any time; when
+ * consent later allows, ads initialise then. While consent
+ * denies ads, callers get a truthful "not allowed" state and
+ * the app stays fully usable without ads.
+ *
+ * Test IDs in this build (AdsConfig); wording in the UI says
+ * so. PRO users never see ads: callers gate every placement
+ * through MainActivity.isPro().
  */
 public final class AdsManager {
 
     public interface Done { void run(); }
-    public interface RewardDone { void run(boolean earned); }
+    /** adsAllowed = consent currently allows requesting ads. */
+    public interface Ready { void run(boolean adsAllowed); }
+
+    /** Rewarded outcomes, reported truthfully to the UI. */
+    public static final int REWARD_EARNED = 0;
+    public static final int REWARD_NOT_FINISHED = 1;
+    public static final int REWARD_NOT_LOADED = 2;
+    public static final int REWARD_CONSENT_DENIED = 3;
+    public static final int REWARD_SHOW_FAILED = 4;
+    public interface RewardDone { void run(int result); }
+
+    private static final long CONSENT_RETRY_GAP_MS = 60L * 1000;
+    private static final long LOAD_RETRY_GAP_MS = 10L * 1000;
 
     private final Activity activity;
-    private boolean consentChecked;
+    private boolean consentInFlight;
+    private long lastConsentTryMs;
     private boolean initialized;
+    private final List<Ready> readyWaiters = new ArrayList<Ready>();
     private AdView banner;
+    private FrameLayout bannerParent;
+    private boolean bannerLoaded;
+    private boolean bannerLoading;
     private InterstitialAd interstitial;
     private boolean interstitialLoading;
+    private long interstitialFailMs;
     private RewardedAd rewarded;
     private boolean rewardedLoading;
+    private long rewardedFailMs;
 
     public AdsManager(Activity activity) {
         this.activity = activity;
     }
 
-    /** UMP consent, then Mobile Ads init + preload. Safe to call often. */
-    public void init(final Done onReady) {
-        if (initialized) { if (onReady != null) onReady.run(); return; }
-        if (consentChecked) return;
-        consentChecked = true;
+    /** True when UMP consent currently allows requesting ads. */
+    public boolean canRequestAds() {
+        try {
+            return UserMessagingPlatform.getConsentInformation(activity)
+                    .canRequestAds();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean isInitialized() { return initialized; }
+
+    /**
+     * UMP consent, then Mobile Ads init + preload. Safe to
+     * call often: retries after a refusal are throttled to
+     * once a minute unless force is set (user tapped a retry /
+     * privacy entry). onReady always runs with the current
+     * consent result, so the UI can explain a no-ads state.
+     */
+    public void init(boolean force, final Ready onReady) {
+        if (initialized) {
+            if (onReady != null) onReady.run(true);
+            return;
+        }
+        if (onReady != null) readyWaiters.add(onReady);
+        long now = System.currentTimeMillis();
+        if (consentInFlight) return;
+        if (!force && lastConsentTryMs > 0
+                && now - lastConsentTryMs < CONSENT_RETRY_GAP_MS) {
+            drainReady(canRequestAds());
+            return;
+        }
+        consentInFlight = true;
+        lastConsentTryMs = now;
         final ConsentInformation consent =
                 UserMessagingPlatform.getConsentInformation(activity);
         ConsentRequestParameters params =
@@ -67,7 +127,8 @@ public final class AdsManager {
                                 new ConsentForm.OnConsentFormDismissedListener() {
                                     @Override public void onConsentFormDismissed(
                                             FormError error) {
-                                        startAds(consent, onReady);
+                                        consentInFlight = false;
+                                        startAds(consent);
                                     }
                                 });
                     }
@@ -75,52 +136,106 @@ public final class AdsManager {
                 new ConsentInformation.OnConsentInfoUpdateFailureListener() {
                     @Override public void onConsentInfoUpdateFailure(
                             FormError error) {
-                        startAds(consent, onReady);
+                        consentInFlight = false;
+                        startAds(consent);
                     }
                 });
     }
 
-    private void startAds(ConsentInformation consent, final Done onReady) {
-        if (!consent.canRequestAds()) return;
-        if (initialized) { if (onReady != null) onReady.run(); return; }
+    private void drainReady(boolean allowed) {
+        List<Ready> waiters = new ArrayList<Ready>(readyWaiters);
+        readyWaiters.clear();
+        for (Ready r : waiters) r.run(allowed);
+    }
+
+    private void startAds(ConsentInformation consent) {
+        if (!consent.canRequestAds()) {
+            // Graceful no-ads state; a later init(true) or the
+            // privacy-options form can still turn ads on.
+            drainReady(false);
+            return;
+        }
+        if (initialized) { drainReady(true); return; }
         initialized = true;
         MobileAds.initialize(activity, status -> {
             loadBanner();
             loadInterstitial();
             loadRewarded();
-            if (onReady != null) onReady.run();
+            drainReady(true);
         });
     }
 
     public boolean privacyOptionsRequired() {
-        return UserMessagingPlatform.getConsentInformation(activity)
-                .getPrivacyOptionsRequirementStatus()
-                == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED;
+        try {
+            return UserMessagingPlatform.getConsentInformation(activity)
+                    .getPrivacyOptionsRequirementStatus()
+                    == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
-    public void showPrivacyOptions(final Done onDone) {
+    /**
+     * Reopen the UMP privacy-options form. Afterwards consent
+     * is re-checked: if it now allows ads and ads never
+     * initialised, they initialise here. onDone reports the
+     * resulting ads-allowed state either way.
+     */
+    public void showPrivacyOptions(final Ready onDone) {
         UserMessagingPlatform.showPrivacyOptionsForm(activity,
                 new ConsentForm.OnConsentFormDismissedListener() {
                     @Override public void onConsentFormDismissed(FormError e) {
-                        if (onDone != null) onDone.run();
+                        if (canRequestAds() && !initialized) {
+                            init(true, onDone);
+                        } else if (onDone != null) {
+                            onDone.run(canRequestAds());
+                        }
                     }
                 });
     }
 
     // ---- Banner (top, Free plan only) ----
+    /**
+     * Attach the banner once. Returning home re-attaches the
+     * same AdView without reloading it (AdMob auto-refreshes);
+     * a fresh load happens only if none ever loaded.
+     */
     public void attachBanner(FrameLayout container) {
         if (banner == null) {
             banner = new AdView(activity);
             banner.setAdUnitId(AdsConfig.BANNER_UNIT_ID);
             banner.setAdSize(adaptiveSize());
+            banner.setAdListener(new com.google.android.gms.ads.AdListener() {
+                @Override public void onAdLoaded() {
+                    bannerLoading = false;
+                    bannerLoaded = true;
+                }
+                @Override public void onAdFailedToLoad(LoadAdError e) {
+                    bannerLoading = false;
+                    bannerLoaded = false;
+                }
+            });
+        }
+        if (bannerParent == container && banner.getParent() == container) {
+            if (initialized && !bannerLoaded) loadBanner();
+            return;
         }
         if (banner.getParent() != null) {
             ((ViewGroup) banner.getParent()).removeView(banner);
         }
+        bannerParent = container;
         container.addView(banner, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        if (initialized) loadBanner();
+        if (initialized && !bannerLoaded) loadBanner();
+    }
+
+    /** Remove the banner (PRO / auth screen): no ad over login. */
+    public void detachBanner() {
+        if (banner != null && banner.getParent() != null) {
+            ((ViewGroup) banner.getParent()).removeView(banner);
+        }
+        bannerParent = null;
     }
 
     private AdSize adaptiveSize() {
@@ -131,16 +246,20 @@ public final class AdsManager {
     }
 
     private void loadBanner() {
-        if (banner != null) banner.loadAd(new AdRequest.Builder().build());
+        if (banner == null || bannerLoading || bannerLoaded) return;
+        bannerLoading = true;
+        banner.loadAd(new AdRequest.Builder().build());
     }
 
     public void bannerPause() { if (banner != null) banner.pause(); }
     public void bannerResume() { if (banner != null) banner.resume(); }
     public void bannerDestroy() { if (banner != null) banner.destroy(); }
 
-    // ---- Interstitial (1 per feature entry, Free plan) ----
+    // ---- Interstitial (frequency capped by caller, Free plan) ----
     public void loadInterstitial() {
         if (!initialized || interstitial != null || interstitialLoading) return;
+        if (System.currentTimeMillis() - interstitialFailMs
+                < LOAD_RETRY_GAP_MS && interstitialFailMs > 0) return;
         interstitialLoading = true;
         InterstitialAd.load(activity, AdsConfig.INTERSTITIAL_UNIT_ID,
                 new AdRequest.Builder().build(),
@@ -152,6 +271,7 @@ public final class AdsManager {
                     @Override public void onAdFailedToLoad(LoadAdError e) {
                         interstitialLoading = false;
                         interstitial = null;
+                        interstitialFailMs = System.currentTimeMillis();
                     }
                 });
     }
@@ -171,23 +291,32 @@ public final class AdsManager {
         }
         final InterstitialAd ad = interstitial;
         interstitial = null;
+        final boolean[] reported = new boolean[]{false};
         ad.setFullScreenContentCallback(new FullScreenContentCallback() {
             @Override public void onAdDismissedFullScreenContent() {
                 loadInterstitial();
-                if (onDone != null) onDone.run();
+                if (!reported[0]) {
+                    reported[0] = true;
+                    if (onDone != null) onDone.run();
+                }
             }
             @Override public void onAdFailedToShowFullScreenContent(
                     AdError e) {
                 loadInterstitial();
-                if (onDone != null) onDone.run();
+                if (!reported[0]) {
+                    reported[0] = true;
+                    if (onDone != null) onDone.run();
+                }
             }
         });
         ad.show(activity);
     }
 
-    // ---- Rewarded (Watch Ads: 3 earned = PRO 24h) ----
+    // ---- Rewarded (Watch Ads: 3 earned = PRO 24h, no ads only) ----
     public void loadRewarded() {
         if (!initialized || rewarded != null || rewardedLoading) return;
+        if (System.currentTimeMillis() - rewardedFailMs
+                < LOAD_RETRY_GAP_MS && rewardedFailMs > 0) return;
         rewardedLoading = true;
         RewardedAd.load(activity, AdsConfig.REWARDED_UNIT_ID,
                 new AdRequest.Builder().build(),
@@ -199,21 +328,29 @@ public final class AdsManager {
                     @Override public void onAdFailedToLoad(LoadAdError e) {
                         rewardedLoading = false;
                         rewarded = null;
+                        rewardedFailMs = System.currentTimeMillis();
                     }
                 });
     }
 
     public boolean rewardedReady() { return rewarded != null; }
+    public boolean rewardedLoading() { return rewardedLoading; }
 
     /**
-     * Show one rewarded ad. onDone(true) only when the earned
-     * reward callback fires; dismissing early or a load/show
-     * failure reports false and does not count.
+     * Show one rewarded ad and report the truthful outcome:
+     * EARNED only on the earned-reward callback; NOT_LOADED
+     * when no ad is ready (a load is kicked off for retry);
+     * CONSENT_DENIED when UMP consent forbids ads;
+     * NOT_FINISHED when dismissed early; SHOW_FAILED on error.
      */
     public void showRewarded(final RewardDone onDone) {
+        if (!canRequestAds()) {
+            if (onDone != null) onDone.run(REWARD_CONSENT_DENIED);
+            return;
+        }
         if (rewarded == null) {
             loadRewarded();
-            if (onDone != null) onDone.run(false);
+            if (onDone != null) onDone.run(REWARD_NOT_LOADED);
             return;
         }
         final RewardedAd ad = rewarded;
@@ -225,7 +362,10 @@ public final class AdsManager {
                 loadRewarded();
                 if (!reported[0]) {
                     reported[0] = true;
-                    if (onDone != null) onDone.run(earned[0]);
+                    if (onDone != null) {
+                        onDone.run(earned[0]
+                                ? REWARD_EARNED : REWARD_NOT_FINISHED);
+                    }
                 }
             }
             @Override public void onAdFailedToShowFullScreenContent(
@@ -233,7 +373,7 @@ public final class AdsManager {
                 loadRewarded();
                 if (!reported[0]) {
                     reported[0] = true;
-                    if (onDone != null) onDone.run(false);
+                    if (onDone != null) onDone.run(REWARD_SHOW_FAILED);
                 }
             }
         });

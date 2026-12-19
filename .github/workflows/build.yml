@@ -12,17 +12,38 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
+      - name: Install Android 36 platform + build-tools
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM="$(command -v sdkmanager || true)"; fi
+          echo "SDK=$SDK sdkmanager=$SDKM"
+          ls "$SDK/platforms" || true
+          if [ -n "$SDKM" ]; then
+            yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+            "$SDKM" "platforms;android-36" "build-tools;36.0.0"
+          fi
+          ls "$SDK/platforms"
+          test -f "$SDK/platforms/android-36/android.jar"
       - name: JVM tests
         run: |
           set -o pipefail
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          JAR="$SDK/platforms/android-36/android.jar"
+          S=src/com/lyly/audioeditor
           mkdir -p /tmp/test-classes
-          javac -cp "$ANDROID_HOME/platforms/android-35/android.jar" -d /tmp/test-classes src/com/lyly/audioeditor/Account.java src/com/lyly/audioeditor/AudioEngine.java src/com/lyly/audioeditor/WatchAds.java src/com/lyly/audioeditor/Security.java src/com/lyly/audioeditor/AdsConfig.java src/com/lyly/audioeditor/Strings.java src/com/lyly/audioeditor/LiveDsp.java tests/TestMain.java
-          java -cp "/tmp/test-classes:$ANDROID_HOME/platforms/android-35/android.jar" TestMain | tail -5
+          javac -encoding UTF-8 -cp "$JAR" -d /tmp/test-classes \
+            $S/Account.java $S/AudioEngine.java $S/WatchAds.java \
+            $S/Security.java $S/AdsConfig.java $S/Strings.java \
+            $S/LiveDsp.java $S/OutputNames.java $S/ToolFiles.java \
+            $S/ProLogic.java $S/LivePreview.java $S/Mp3Encoder.java \
+            $S/FileLogic.java tests/TestMain.java
+          java -cp "/tmp/test-classes:$JAR" TestMain | tail -5
       - name: Decode signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
         run: echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/audioeditor.keystore"
-      - name: Build release APK
+      - name: Build release APK + AAB
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/audioeditor.keystore
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}

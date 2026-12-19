@@ -4,18 +4,27 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.ProgressDialog;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.ExifInterface;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaRecorder;
 import android.media.MediaPlayer;
@@ -26,14 +35,18 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.provider.OpenableColumns;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.WindowInsets;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -53,27 +66,37 @@ import android.widget.Toast;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Audio Editor for Lyly, v1.12: real Google AdMob ads
- * (banner top / interstitial / rewarded 3 = PRO 24h) and
- * Play Billing PRO subscription pro_monthly ($2/month).
- * Google TEST ad IDs until Lyly's real IDs (AdsConfig).
+ * Audio Editor for Lyly: Google AdMob ads (banner top /
+ * interstitial capped / rewarded 3 = PRO 24h) and Play
+ * Billing PRO subscription pro_monthly. PRO = NO ADS ONLY:
+ * every feature is free for everyone. This build uses Google
+ * TEST ad IDs (AdsConfig) and the UI says so.
  * No working panel/toast (user request v1.16); errors still show.
  */
 public class MainActivity extends Activity {
 
     private static final int REQ_PICK = 1001;
+    private static final int REQ_SAVE_AS = 1002;
     private static final int NAVY = 0xFF0A1030;
     private static final int PANEL = 0xFF141C4A;
     private static final int PANEL2 = 0xFF1B2560;
@@ -117,30 +140,93 @@ public class MainActivity extends Activity {
     private View bottomView;
     private boolean langFromAuth;
 
-    // Current tool screen state
+    // Current tool screen state. File slots are isolated per
+    // tool: each tool has its own slot list, so files chosen in
+    // one tool never leak into another (Merge can only export
+    // tracks chosen in Merge). `files` is the current tool's list.
     private String currentOp;
-    private final List<Uri> files = new ArrayList<Uri>(); // slots, may contain nulls
+    private final ToolFiles<Uri> toolFiles = new ToolFiles<Uri>();
+    private List<Uri> files = new ArrayList<Uri>(); // slots, may contain nulls
+    // Slot snapshot for the running export job, so navigating to
+    // another tool mid-job cannot change what the job decodes.
+    private final ThreadLocal<List<Uri>> jobSlots =
+            new ThreadLocal<List<Uri>>();
+    // Probe results cached per file (extractor open is not free).
+    private final Map<String, double[]> probeCache =
+            new ConcurrentHashMap<String, double[]>();
+    private final Map<String, String> nameCache =
+            new ConcurrentHashMap<String, String>();
+    private final java.util.Set<String> probePending =
+            java.util.Collections.newSetFromMap(
+                    new ConcurrentHashMap<String, Boolean>());
+    // Short IO (probe/query/retriever/MediaStore/image decode)
+    // off the UI thread; heavy stays for export jobs only.
+    private final ExecutorService io =
+            Executors.newSingleThreadExecutor();
+    private final AtomicInteger probeGeneration = new AtomicInteger();
+    private final AtomicInteger outputsGeneration = new AtomicInteger();
+    private final AtomicInteger playerGeneration = new AtomicInteger();
+    private final AtomicInteger imageGeneration = new AtomicInteger();
+    private final Map<String, Integer> scrollByOp =
+            new HashMap<String, Integer>();
+    private File pendingSaveAs;
+    private BroadcastReceiver noisyReceiver;
     private int pendingPickSlot = -1;
     private MediaPlayer player;
     // v1.15 live preview (real-time DSP while playing)
-    private LivePreview live;
-    private LiveDsp.Params liveParams;
+    private volatile LivePreview live;
+    private volatile LiveDsp.Params liveParams;
     private Runnable liveSync;
-    private String liveKey;
+    private volatile String liveKey;
     private SeekBar liveSeek;
     private TextView livePos;
     private final Handler liveHandler = new Handler(Looper.getMainLooper());
     private TextView infoText;
+    // Double-tap / busy guard: one heavy job at a time on a single
+    // executor, save/auto buttons disabled while it runs. No
+    // working panel/toast (user rule) — buttons just grey out.
+    private final ExecutorService heavy =
+            Executors.newSingleThreadExecutor();
+    private final AtomicBoolean jobRunning = new AtomicBoolean(false);
+    private final List<View> busyViews = new ArrayList<View>();
+    // Live preview load generation: stale decodes never start
+    // playing after the user leaves the screen or taps again.
+    private int liveGeneration;
+    private String liveLoadingKey;
+    private String savedLiveKey;
+    private double savedLivePosSec = -1;
+    // Tool settings snapshots, restored when a screen rebuilds
+    // (picker return, ad, navigation) instead of resetting.
+    private final Map<String, List<int[]>> snapControls =
+            new HashMap<String, List<int[]>>();
+    private final Map<String, List<String>> snapTexts =
+            new HashMap<String, List<String>>();
+    private boolean restoringState;
+    private boolean restoreScaleSliders;
+    // Sound Mastering measured plan (preview = export level).
+    private volatile double masterPlanGain;
+    private volatile double masterPlanCorrection;
+    private volatile double masterPlanTarget = -14;
+    private volatile String masterPlanSig = "";
+    private volatile String masterPendingSig = "";
+    private int masterPlanGen;
+    private Runnable masterPlanRunnable;
+    // Audio focus for MediaPlayer previews.
+    private AudioManager audioManager;
+    private AudioFocusRequest focusRequest;
+    private boolean focusHeld;
 
     // v1.3 Creative state
     private TextToSpeech tts;
     private boolean ttsReady;
+    private volatile boolean ttsSaving;
+    private volatile boolean sttListening;
     private TextView ttsStatus;
     private SpeechRecognizer recognizer;
     private EditText sttResult;
     private TextView sttStatus;
     private MediaRecorder recorder;
-    private File recFile;
+    private File recFile; // in-progress .part.m4a while recording
     private boolean recording;
     private boolean recPaused;
     private long recStartMs;
@@ -155,14 +241,34 @@ public class MainActivity extends Activity {
     private AdsManager ads;
     private BillingManager billing;
     private FrameLayout bannerContainer;
-    private String proPrice; // formatted price from Play
-    private boolean billingUserAction; // toast only for user taps
+    private String proPrice; // formatted price from Play only
+    private TextView proPriceView; // open PRO dialog price line
     private String pendingOp; // feature waiting behind the Free-plan ad
+    private boolean interstitialShowing; // double-tap race guard
+    private boolean shellVisible; // banner never over auth
+    private String langReturnOp; // screen to return to after language
+    private final Handler proHandler = new Handler(Looper.getMainLooper());
+    private final Runnable proRefresh = new Runnable() {
+        @Override public void run() {
+            updateProBadge(); // 24h expiry refreshes badge/banner
+            scheduleProRefresh();
+        }
+    };
 
     // v1.11 Watch Ads: ads completed in the current 3-ad run
     private int watchAdsWatched = 0;
 
     private String T(String khmer) { return Strings.t(khmer); }
+
+    /** Submit IO work; after onDestroy shutdown it is dropped
+     *  silently instead of crashing with RejectedExecution. */
+    private void safeIo(Runnable r) {
+        try { io.execute(r); } catch (Exception ignored) { }
+    }
+
+    private void safeHeavy(Runnable r) {
+        try { heavy.execute(r); } catch (Exception ignored) { }
+    }
 
     private SharedPreferences prefs() {
         return getSharedPreferences("audio_editor", MODE_PRIVATE);
@@ -172,15 +278,23 @@ public class MainActivity extends Activity {
         return prefs().getString("acct_email", "");
     }
 
-    /** PRO only with a valid HMAC tag: editing prefs cannot grant PRO. */
+    /**
+     * PRO = no ads only, tied to the logged-in account session
+     * and a valid HMAC tag: editing prefs cannot grant PRO,
+     * and logging out ends PRO until the account logs back in.
+     */
     private boolean isPro() {
         SharedPreferences pf = prefs();
-        if (Security.proSubValid(accountEmail(),
-                pf.getString("pro_sub_tag", ""))) return true;
-        long until = pf.getLong("pro_until_ms", 0L);
-        return until > System.currentTimeMillis()
-                && Security.proValid(until, accountEmail(),
-                        pf.getString("pro_hmac", ""));
+        boolean sub = Security.proSubValid(accountEmail(),
+                pf.getString("pro_sub_tag", ""));
+        return ProLogic.isPro(isLoggedIn(), sub, validProUntil(),
+                System.currentTimeMillis());
+    }
+
+    /** Subscription PRO stored locally (before session check). */
+    private boolean hasSubTag() {
+        return Security.proSubValid(accountEmail(),
+                prefs().getString("pro_sub_tag", ""));
     }
 
     /** Valid PRO expiry for display (0 when missing/tampered). */
@@ -193,16 +307,86 @@ public class MainActivity extends Activity {
     private boolean accountIntegrityOk() {
         if (!hasAccount()) return true;
         SharedPreferences pf = prefs();
-        return Security.accountValid(pf.getString("acct_name", ""),
+        return Security.accountValid2(pf.getString("acct_name", ""),
                 pf.getString("acct_email", ""), pf.getString("acct_salt", ""),
-                pf.getString("acct_hash", ""), pf.getString("acct_hmac", ""));
+                pf.getString("acct_hash", ""),
+                pf.getString("acct_q", ""), pf.getString("acct_q_salt", ""),
+                pf.getString("acct_q_hash", ""),
+                pf.getString("acct_hmac", ""));
+    }
+
+    /** Stamp the account record, including recovery fields. */
+    private SharedPreferences.Editor stampAccount(
+            SharedPreferences.Editor ed, String name, String email,
+            String salt, String hash) {
+        SharedPreferences pf = prefs();
+        return stampAccount(ed, name, email, salt, hash,
+                pf.getString("acct_q", ""), pf.getString("acct_q_salt", ""),
+                pf.getString("acct_q_hash", ""));
     }
 
     private SharedPreferences.Editor stampAccount(
             SharedPreferences.Editor ed, String name, String email,
-            String salt, String hash) {
-        return ed.putString("acct_hmac",
-                Security.accountTag(name, email, salt, hash));
+            String salt, String hash, String question,
+            String qSalt, String qHash) {
+        return ed.putString("acct_hmac", Security.accountTag2(
+                name, email, salt, hash, question, qSalt, qHash));
+    }
+
+    // ---- Login / recovery throttle (persisted, survives restart) ----
+    private long loginLockSec() {
+        SharedPreferences pf = prefs();
+        return ProLogic.lockRemainingSec(pf.getInt("login_fails", 0),
+                pf.getLong("login_last_fail_ms", 0L),
+                System.currentTimeMillis());
+    }
+
+    /** True when locked out (toast already shown). */
+    private boolean loginLocked() {
+        long left = loginLockSec();
+        if (left <= 0) return false;
+        toast(String.format(Locale.US,
+                T("សាកច្រើនដងពេក សូមរង់ចាំ %d វិនាទី"), left));
+        return true;
+    }
+
+    private void loginFailed() {
+        SharedPreferences pf = prefs();
+        pf.edit().putInt("login_fails", pf.getInt("login_fails", 0) + 1)
+                .putLong("login_last_fail_ms", System.currentTimeMillis())
+                .apply();
+    }
+
+    private void loginSucceeded() {
+        prefs().edit().remove("login_fails")
+                .remove("login_last_fail_ms").apply();
+    }
+
+    /**
+     * After a successful password check: migrate a legacy
+     * single-round hash to PBKDF2 and re-stamp the account.
+     */
+    private void migratePasswordHash(String password) {
+        SharedPreferences pf = prefs();
+        String hash = pf.getString("acct_hash", "");
+        if (!Account.needsUpgrade(hash)) {
+            // Re-stamp with the v2 derived-key tag.
+            stampAccount(pf.edit(), pf.getString("acct_name", ""),
+                    pf.getString("acct_email", ""),
+                    pf.getString("acct_salt", ""), hash).apply();
+            return;
+        }
+        String salt = Account.newSalt();
+        String newHash = Account.hashPassword(password, salt);
+        stampAccount(pf.edit().putString("acct_salt", salt)
+                        .putString("acct_hash", newHash),
+                pf.getString("acct_name", ""), pf.getString("acct_email", ""),
+                salt, newHash).apply();
+    }
+
+    /** Normalised recovery answer (trim + lower-case). */
+    private static String normAnswer(String a) {
+        return a == null ? "" : a.trim().toLowerCase(Locale.US);
     }
 
     /**
@@ -278,38 +462,49 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Hacker protection checks at launch: repackaged APK
-     * (signature mismatch) is blocked; debugger/root warn.
+     * Hacker protection checks at launch. Known signing cert
+     * (upload key, or Play App Signing key once configured in
+     * Security) passes silently. An UNKNOWN cert warns once
+     * and the app stays usable: Play re-signs uploads with
+     * Google's key, so bricking on mismatch would lock out
+     * every genuine Play Store install (audit issue 10).
+     * Debugger/root also warn once.
      */
     private void runSecurityChecks() {
-        if (!Security.certMatches(signingCertSha256())) {
+        StringBuilder warn = new StringBuilder();
+        if (Security.certStatus(signingCertSha256())
+                == Security.CERT_UNKNOWN
+                && !prefs().getBoolean("sec_cert_warn_shown", false)) {
+            warn.append(T("កម្មវិធីនេះមានហត្ថលេខាដែលមិនស្គាល់។ បើអ្នកទាញយកពី Play Store ឬពី Lyly វាមិនអីទេ តែបើមកពីកន្លែងផ្សេង សូមប្រយ័ត្ន។"));
+        }
+        if (!prefs().getBoolean("sec_warn_shown", false)) {
+            if (Debug.isDebuggerConnected()
+                    || Debug.waitingForDebugger()) {
+                if (warn.length() > 0) warn.append("\n");
+                warn.append(T("រកឃើញ Debugger — កម្មវិធីអាចមិនមានសុវត្ថិភាព។"));
+            }
+            if (looksRooted()) {
+                if (warn.length() > 0) warn.append("\n");
+                warn.append(T("ទូរស័ព្ទនេះអាចមាន Root — ទិន្នន័យគណនីអាចមិនមានសុវត្ថិភាព។"));
+            }
+        }
+        // Security warnings once only; dismissal remembered.
+        if (warn.length() > 0) {
+            prefs().edit().putBoolean("sec_warn_shown", true)
+                    .putBoolean("sec_cert_warn_shown", true).apply();
             new AlertDialog.Builder(this)
                     .setTitle(T("ការពារសុវត្ថិភាព"))
-                    .setMessage(T("កម្មវិធីនេះត្រូវបានកែប្រែ (ហត្ថលេខាមិនត្រូវ)។ សូមដំឡើងកម្មវិធីដើមរបស់ Lyly វិញ។"))
-                    .setCancelable(false)
+                    .setMessage(warn.toString())
                     .setPositiveButton(T("យល់ហើយ"),
                             new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(
                                 android.content.DialogInterface d, int w) {
-                            finish();
+                            prefs().edit()
+                                    .putBoolean("sec_warn_shown", true)
+                                    .putBoolean("sec_cert_warn_shown", true)
+                                    .apply();
                         }
                     })
-                    .show();
-            return;
-        }
-        StringBuilder warn = new StringBuilder();
-        if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
-            warn.append(T("រកឃើញ Debugger — កម្មវិធីអាចមិនមានសុវត្ថិភាព។"));
-        }
-        if (looksRooted()) {
-            if (warn.length() > 0) warn.append("\n");
-            warn.append(T("ទូរស័ព្ទនេះអាចមាន Root — ទិន្នន័យគណនីអាចមិនមានសុវត្ថិភាព។"));
-        }
-        if (warn.length() > 0) {
-            new AlertDialog.Builder(this)
-                    .setTitle(T("ការពារសុវត្ថិភាព"))
-                    .setMessage(warn.toString())
-                    .setPositiveButton(T("យល់ហើយ"), null)
                     .show();
         }
     }
@@ -348,7 +543,15 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         migrateSecurity();
-        Strings.lang = prefs().getInt("app_language", 0);
+        if (prefs().contains("app_language")) {
+            Strings.lang = prefs().getInt("app_language", 0);
+        } else {
+            // First launch follows the device locale (Khmer fallback).
+            Locale device = Locale.getDefault();
+            Strings.lang = ProLogic.langForLocale(
+                    device.getLanguage(), device.getCountry());
+            prefs().edit().putInt("app_language", Strings.lang).apply();
+        }
         if (Strings.lang < 0 || Strings.lang > 9) Strings.lang = 0;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -364,6 +567,9 @@ public class MainActivity extends Activity {
         menuBtn.setOrientation(LinearLayout.VERTICAL);
         menuBtn.setGravity(Gravity.CENTER);
         menuBtn.setPadding(dp(4), dp(8), dp(16), dp(8));
+        menuBtn.setMinimumWidth(dp(48));
+        menuBtn.setMinimumHeight(dp(48));
+        menuBtn.setContentDescription(T("ការកំណត់"));
         for (int i = 0; i < 3; i++) {
             View bar = new View(this);
             bar.setBackgroundColor(Color.WHITE);
@@ -388,6 +594,8 @@ public class MainActivity extends Activity {
         proBadge.setTypeface(Typeface.DEFAULT_BOLD);
         proBadge.setGravity(Gravity.CENTER);
         proBadge.setPadding(dp(14), dp(6), dp(14), dp(6));
+        proBadge.setMinimumHeight(dp(48));
+        proBadge.setContentDescription("PRO");
         GradientDrawable gold = new GradientDrawable();
         gold.setColor(GOLD);
         gold.setCornerRadius(dp(10));
@@ -403,6 +611,9 @@ public class MainActivity extends Activity {
         langBtn.setTypeface(Typeface.DEFAULT_BOLD);
         langBtn.setGravity(Gravity.CENTER);
         langBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        langBtn.setMinimumWidth(dp(48));
+        langBtn.setMinimumHeight(dp(48));
+        langBtn.setContentDescription(T("ភាសា"));
         GradientDrawable langBg = new GradientDrawable();
         langBg.setColor(PANEL2);
         langBg.setCornerRadius(dp(10));
@@ -441,8 +652,10 @@ public class MainActivity extends Activity {
         bottom.setOrientation(LinearLayout.HORIZONTAL);
         bottom.setBackgroundColor(PANEL);
         bottom.setPadding(dp(8), dp(6), dp(8), dp(10));
-        navCreate = navButton(T(" Create\nបង្កើត"));
-        navOutputs = navButton(T(" Outputs\nឯកសារ"));
+        navCreate = navButton(Strings.isEnglish()
+                ? "Create" : T(" Create\nបង្កើត"));
+        navOutputs = navButton(Strings.isEnglish()
+                ? "Outputs" : T(" Outputs\nឯកសារ"));
         navCreate.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { busy(T("បើក Create បង្កើត")); goHome(); }
         });
@@ -454,10 +667,57 @@ public class MainActivity extends Activity {
         bottomView = bottom;
         root.addView(bottom);
 
+        // Edge-to-edge (Android 15): pad for system bars and
+        // the keyboard so nothing hides under them.
+        root.setOnApplyWindowInsetsListener(
+                new View.OnApplyWindowInsetsListener() {
+            @Override public WindowInsets onApplyWindowInsets(
+                    View v, WindowInsets insets) {
+                int l, t, r, b;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    android.graphics.Insets bars = insets.getInsets(
+                            WindowInsets.Type.systemBars());
+                    android.graphics.Insets ime = insets.getInsets(
+                            WindowInsets.Type.ime());
+                    l = bars.left; t = bars.top; r = bars.right;
+                    b = Math.max(bars.bottom, ime.bottom);
+                } else {
+                    l = insets.getSystemWindowInsetLeft();
+                    t = insets.getSystemWindowInsetTop();
+                    r = insets.getSystemWindowInsetRight();
+                    b = insets.getSystemWindowInsetBottom();
+                }
+                // Large screens: keep a readable column width.
+                int widthDp = (int) (getResources()
+                        .getDisplayMetrics().widthPixels
+                        / getResources().getDisplayMetrics().density);
+                int side = widthDp > 700 ? dp((widthDp - 700) / 2) : 0;
+                v.setPadding(l + side, t, r + side, b);
+                return insets;
+            }
+        });
+        try {
+            getWindow().setStatusBarColor(NAVY);
+            getWindow().setNavigationBarColor(NAVY);
+        } catch (Exception ignored) { }
         setContentView(root);
+        registerNoisyReceiver();
+        registerPredictiveBack();
+        cleanupTempFilesAsync();
         updateProBadge();
+        scheduleProRefresh();
         runSecurityChecks();
         restoreState(savedInstanceState);
+        // Language change: return to the screen the user was on
+        // (watch-ads progress / settings / tool preserved), and
+        // toast in the NEW language.
+        String langReturn = prefs().getString("lang_return_op", null);
+        if (langReturn != null) {
+            prefs().edit().remove("lang_return_op").apply();
+            langReturnOp = langReturn;
+            currentOp = langReturn.isEmpty() ? null : langReturn;
+            toast(T("បានប្តូរភាសាហើយ"));
+        }
         // Migration (v1.5/v1.6 account): stamp member-since if missing.
         if (hasAccount() && prefs().getLong("acct_created_ms", 0L) == 0L) {
             prefs().edit().putLong("acct_created_ms", System.currentTimeMillis()).apply();
@@ -471,7 +731,9 @@ public class MainActivity extends Activity {
             }
         } else if ("language".equals(currentOp)) {
             showLanguageScreen();
-        } else if ("settings".equals(currentOp) || "watchads".equals(currentOp)) {
+        } else if ("watchads".equals(currentOp)) {
+            showWatchAdsScreen(true); // progress preserved
+        } else if ("settings".equals(currentOp)) {
             showSettingsScreen();
         } else if (currentOp != null) {
             openTool(currentOp, true);
@@ -485,26 +747,53 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setTextSize(14);
+        b.setMinimumHeight(dp(48));
         b.setBackgroundColor(Color.TRANSPARENT);
         return b;
     }
 
     private void setShellVisible(boolean visible) {
+        shellVisible = visible;
         int vis = visible ? View.VISIBLE : View.GONE;
         if (headerView != null) headerView.setVisibility(vis);
         if (subtitleView != null) subtitleView.setVisibility(vis);
         if (bottomView != null) bottomView.setVisibility(vis);
-        if (bannerView != null) {
-            bannerView.setVisibility(visible && !isPro()
-                    ? View.VISIBLE : View.GONE);
+        updateBannerVisibility();
+    }
+
+    /** Banner only in-app for Free users: never over auth. */
+    private void updateBannerVisibility() {
+        if (bannerView == null) return;
+        boolean show = shellVisible
+                && gateState() == Account.GATE_ENTER && !isPro();
+        bannerView.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show && ads != null) ads.detachBanner();
+    }
+
+    /** Refresh PRO badge/banner when rewarded 24h expires. */
+    private void scheduleProRefresh() {
+        proHandler.removeCallbacks(proRefresh);
+        long until = validProUntil();
+        long delay = 60L * 1000;
+        if (until > System.currentTimeMillis()) {
+            delay = Math.min(delay,
+                    until - System.currentTimeMillis() + 1000);
         }
+        proHandler.postDelayed(proRefresh, Math.max(delay, 1000));
     }
 
     private void showLanguageScreen() {
+        // Remember where to return after a language change so
+        // watch-ads progress / settings / tool state survive.
+        if (!"language".equals(currentOp)) {
+            langReturnOp = currentOp;
+        }
         // While gated (no account / logged out) keep shell hidden so
         // header buttons cannot bypass the account gate.
         setShellVisible(gateState() == Account.GATE_ENTER);
-        stopPlayer();
+        leaveMicTools("language");
+        captureToolState();
+        pausePlayer();
         if (toolView != null) { content.removeView(toolView); }
         currentOp = "language";
         createView.setVisibility(View.GONE);
@@ -546,11 +835,18 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, dp(4), 0, dp(4));
             b.setLayoutParams(lp);
+            b.setMinimumHeight(dp(48));
             b.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     Strings.lang = idx;
-                    prefs().edit().putInt("app_language", idx).apply();
-                    toast(T("បានប្តូរភាសាហើយ"));
+                    // Persist return screen + watch-ads progress;
+                    // onCreate routes back and toasts in the
+                    // new language.
+                    prefs().edit().putInt("app_language", idx)
+                            .putString("lang_return_op",
+                                    langReturnOp == null ? "" : langReturnOp)
+                            .putInt("watch_progress_tmp", watchAdsWatched)
+                            .apply();
                     recreate();
                 }
             });
@@ -561,11 +857,14 @@ public class MainActivity extends Activity {
     }
 
     private void goHome() {
+        leaveMicTools(null);
         pendingOp = null;
-        ensureAdsAndBilling();
         setShellVisible(true);
+        ensureAdsAndBilling();
         langFromAuth = false;
-        stopPlayer();
+        captureToolState();
+        pausePlayer();
+        busyViews.clear();
         currentOp = null;
         if (toolView != null) { content.removeView(toolView); toolView = null; }
         createView.setVisibility(View.VISIBLE);
@@ -575,7 +874,11 @@ public class MainActivity extends Activity {
     }
 
     private void showOutputs() {
-        stopPlayer();
+        leaveMicTools(null);
+        setShellVisible(true);
+        captureToolState();
+        pausePlayer();
+        busyViews.clear();
         if (toolView != null) { content.removeView(toolView); toolView = null; }
         currentOp = null;
         createView.setVisibility(View.GONE);
@@ -586,20 +889,32 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public void onBackPressed() {
+    public void onBackPressed() { handleBack(); }
+
+    private void handleBack() {
         if ("auth_create".equals(currentOp) || "auth_login".equals(currentOp)) {
             super.onBackPressed(); // cannot enter app without account
         } else if ("language".equals(currentOp) && langFromAuth
                 && gateState() != Account.GATE_ENTER) {
             busy(T("ត្រឡប់ទៅទំព័រដើម"));
             showAuthScreen(gateState() == Account.GATE_LOGIN);
+        } else if ("language".equals(currentOp)) {
+            // Back returns to the screen language was opened from.
+            String back = langReturnOp;
+            if ("settings".equals(back)) showSettingsScreen();
+            else if ("watchads".equals(back)) showWatchAdsScreen(true);
+            else if (back != null && isToolOp(back)) openTool(back, true);
+            else goHome();
         } else if ("watchads".equals(currentOp)) {
             busy(T("ត្រឡប់ទៅការកំណត់"));
-            if (watchAdsWatched < WatchAds.REQUIRED) {
+            if (watchAdsWatched > 0
+                    && watchAdsWatched < WatchAds.REQUIRED) {
                 toast(String.format(Locale.US,
                         T("មើលបាន %d/3 Ads — មិនទាន់បាន PRO ទេ ត្រូវមើលឱ្យចប់ ៣ ដង"),
                         watchAdsWatched));
             }
+            watchAdsWatched = 0;
+            prefs().edit().remove("watch_progress_tmp").apply();
             showSettingsScreen();
         } else if (currentOp != null) {
             busy(T("ត្រឡប់ទៅទំព័រដើម"));
@@ -615,30 +930,155 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         if (ads != null) ads.bannerPause();
-        stopPlayer();
-        if (tts != null) { try { tts.stop(); } catch (Exception ignored) { } }
+        // Picker / ad / home: pause only. Position and settings
+        // are kept; the user taps Play to continue.
+        captureToolState();
+        pausePlayer();
+        // Mic never keeps running in the background: finalize a
+        // recording cleanly and cancel speech recognition.
+        if (recording) finalizeRecording(true, false);
+        stopRecognition();
+        // TTS preview stops, but an in-progress save synthesis
+        // is never orphaned: it finishes and reports saved.
+        if (tts != null && !ttsSaving) {
+            try { tts.stop(); } catch (Exception ignored) { }
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         if (ads != null) ads.bannerResume();
+        if (live != null) startLivePolling();
+        updateProBadge();
+        scheduleProRefresh();
+        // Re-check subscription ownership (cancel/refund ends
+        // PRO); background query stays silent.
+        if (gateState() == Account.GATE_ENTER) {
+            ensureAdsAndBilling();
+            if (billing != null) billing.refreshOwnership();
+        }
     }
 
     @Override
     protected void onDestroy() {
+        proHandler.removeCallbacks(proRefresh);
+        if (noisyReceiver != null) {
+            try { unregisterReceiver(noisyReceiver); }
+            catch (Exception ignored) { }
+            noisyReceiver = null;
+        }
         if (ads != null) ads.bannerDestroy();
         if (billing != null) billing.end();
+        // Rotation / finish: finalize a recording (stop, rename
+        // from .part, copy queued) instead of corrupting it.
+        if (recording) finalizeRecording(false);
+        stopRecognition();
         stopPlayer();
+        heavy.shutdownNow();
+        io.shutdown(); // queued MediaStore copies still finish
         if (tts != null) { try { tts.shutdown(); } catch (Exception ignored) { } tts = null; }
         if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) { } recognizer = null; }
         recHandler.removeCallbacksAndMessages(null);
         if (recorder != null) {
-            try { recorder.stop(); } catch (Exception ignored) { }
             try { recorder.release(); } catch (Exception ignored) { }
             recorder = null;
         }
         super.onDestroy();
+    }
+
+    /** Headphone unplug: pause instead of blasting the speaker. */
+    private void registerNoisyReceiver() {
+        noisyReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) {
+                pausePlayer();
+                if (tts != null && !ttsSaving) {
+                    try { tts.stop(); } catch (Exception ignored) { }
+                }
+            }
+        };
+        try {
+            registerReceiver(noisyReceiver, new android.content
+                    .IntentFilter(AudioManager
+                            .ACTION_AUDIO_BECOMING_NOISY));
+        } catch (Exception ignored) { noisyReceiver = null; }
+    }
+
+    /** Predictive back (Android 13+): same handling as the
+     *  classic back button, registered with the dispatcher. */
+    private void registerPredictiveBack() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        try {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher
+                            .PRIORITY_DEFAULT,
+                    new android.window.OnBackInvokedCallback() {
+                @Override public void onBackInvoked() { handleBack(); }
+            });
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * Leaving Recorder / Speech-to-Text (or the app) stops the
+     * mic cleanly: a recording is finalized and saved, speech
+     * recognition is cancelled. Never background mic.
+     */
+    private void leaveMicTools(String nextOp) {
+        if (!OP_REC.equals(nextOp) && recording) {
+            finalizeRecording(true, false);
+        }
+        if (!OP_STT.equals(nextOp) && sttListening) {
+            stopRecognition();
+        }
+        if (!OP_TTS.equals(nextOp) && tts != null && !ttsSaving) {
+            try { tts.stop(); } catch (Exception ignored) { }
+        }
+    }
+
+    private void stopRecognition() {
+        if (sttListening) abandonAudioFocus();
+        sttListening = false;
+        if (recognizer != null) {
+            try { recognizer.cancel(); } catch (Exception ignored) { }
+            try { recognizer.destroy(); } catch (Exception ignored) { }
+            recognizer = null;
+        }
+    }
+
+    /**
+     * Startup cleanup: temp/partial files from a killed process
+     * (job temps, TTS temps, interrupted .part recordings) are
+     * removed off the UI thread, never listed as results.
+     */
+    private void cleanupTempFilesAsync() {
+        safeIo(new Runnable() {
+            @Override public void run() {
+                boolean interruptedRec = false;
+                try {
+                    File[] all = outputsDir().listFiles();
+                    if (all != null) {
+                        for (File f : all) {
+                            if (f.isFile() && FileLogic
+                                    .isTempFile(f.getName())) {
+                                if (f.getName().startsWith("rec-")) {
+                                    interruptedRec = true;
+                                }
+                                f.delete();
+                            }
+                        }
+                    }
+                } catch (Exception ignored) { }
+                if (interruptedRec) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (!isFinishing() && !isDestroyed()) {
+                                toast(T("ការថតមុនត្រូវបានកាត់ផ្តាច់ មិនបានរក្សាទុកទេ"));
+                            }
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /** Runtime mic permission with Khmer explanation; runs action when granted. */
@@ -649,12 +1089,39 @@ public class MainActivity extends Activity {
             return;
         }
         pendingMicAction = action;
+        // Permanently denied: the system dialog will not show
+        // again, so offer a direct Open Settings button.
+        if (prefs().getBoolean("mic_asked", false)
+                && !shouldShowRequestPermissionRationale(
+                        Manifest.permission.RECORD_AUDIO)) {
+            new AlertDialog.Builder(this)
+                    .setTitle(T("ត្រូវការអនុញ្ញាតប្រើមីក្រូហ្វូន"))
+                    .setMessage(T("មីក្រូហ្វូនត្រូវបានបិទ។ បើកក្នុង Settings។"))
+                    .setPositiveButton(T("បើក Settings"),
+                            new android.content.DialogInterface
+                                    .OnClickListener() {
+                        @Override public void onClick(
+                                android.content.DialogInterface d, int w) {
+                            try {
+                                Intent i = new Intent(Settings
+                                        .ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:"
+                                                + getPackageName()));
+                                startActivity(i);
+                            } catch (Exception ignored) { }
+                        }
+                    })
+                    .setNegativeButton(T("បោះបង់"), null)
+                    .show();
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle(T("ត្រូវការអនុញ្ញាតប្រើមីក្រូហ្វូន"))
                 .setMessage(T("មុខងារនេះត្រូវថតសម្លេងពីមីក្រូហ្វូន។ សូមចុចអនុញ្ញាត (Allow) ")
                         + T("នៅផ្ទាំងបន្ទាប់។ សម្លេងនៅលើទូរស័ព្ទរបស់ Lyly ប៉ុណ្ណោះ។"))
                 .setPositiveButton(T("យល់ហើយ"), new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
+                        prefs().edit().putBoolean("mic_asked", true).apply();
                         requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
                     }
                 })
@@ -680,44 +1147,70 @@ public class MainActivity extends Activity {
     }
 
     private void updateProBadge() {
-        proBadge.setText(isPro() ? "PRO ON" : "PRO");
-        if (bannerView != null) {
-            bannerView.setVisibility(isPro() ? View.GONE : View.VISIBLE);
+        if (proBadge != null) {
+            proBadge.setText(isPro() ? "PRO ON" : "PRO");
+        }
+        updateBannerVisibility();
+        if (shellVisible && gateState() == Account.GATE_ENTER
+                && !isPro() && ads != null && bannerContainer != null) {
+            ads.attachBanner(bannerContainer);
         }
     }
 
-    /** UMP consent + AdMob init + Billing connect (once, in-app). */
+    /**
+     * UMP consent + AdMob init + Billing connect (in-app only).
+     * Consent refusal is retryable; billing ownership is
+     * re-queried so cancel/refund ends subscription PRO.
+     */
     private void ensureAdsAndBilling() {
         if (gateState() != Account.GATE_ENTER) return;
         if (ads == null) ads = new AdsManager(this);
         if (bannerContainer != null && !isPro()) {
             ads.attachBanner(bannerContainer);
         }
-        ads.init(null);
+        ads.init(false, new AdsManager.Ready() {
+            @Override public void run(boolean adsAllowed) {
+                updateProBadge();
+            }
+        });
         if (billing == null) {
             billing = new BillingManager(this, new BillingManager.Listener() {
-                @Override public void onProOwned() {
+                @Override public void onOwnership(boolean owned,
+                        boolean pending, boolean userAction) {
+                    int action = ProLogic.ownershipAction(owned, pending);
                     boolean was = isPro();
-                    grantProSubscription();
-                    if (billingUserAction && !was) {
-                        toast(T("អរគុណ! PRO ជាវប្រចាំខែបើកហើយ"));
-                    } else if (billingUserAction) {
-                        toast(T("បានស្តារ PRO ហើយ"));
+                    if (action == ProLogic.OWN_GRANT) {
+                        grantProSubscription();
+                        if (userAction) {
+                            toast(T(was ? "បានស្តារ PRO ហើយ"
+                                    : "អរគុណ! PRO ជាវប្រចាំខែបើកហើយ"));
+                        }
+                    } else if (action == ProLogic.OWN_CLEAR) {
+                        // Cancel/refund: subscription PRO ends.
+                        // A valid rewarded 24h is kept.
+                        clearProSubscription();
+                        if (userAction) {
+                            toast(T("រកមិនឃើញ PRO ដែលបានទិញទេ"));
+                        }
+                    } else if (userAction && pending) {
+                        toast(T("Google Play មិនទាន់រួចទេ សូមសាកម្តងទៀត"));
                     }
-                    billingUserAction = false;
                 }
-                @Override public void onPrice(String price) { proPrice = price; }
-                @Override public void onNothingOwned(boolean cancelled) {
-                    if (billingUserAction && !cancelled) {
-                        toast(T("រកមិនឃើញ PRO ដែលបានទិញទេ"));
+                @Override public void onPrice(String price) {
+                    proPrice = price;
+                    if (proPriceView != null) {
+                        proPriceView.setText("\n" + String.format(
+                                Locale.US, T("តម្លៃ PRO៖ %s / ខែ"), price));
                     }
-                    billingUserAction = false;
                 }
-                @Override public void onError() {
-                    if (billingUserAction) {
+                @Override public void onError(boolean userAction) {
+                    // Query errors never clear PRO (offline-safe).
+                    if (userAction) {
                         toast(T("ទិញមិនបានទេ — សូមសាកម្តងទៀត"));
                     }
-                    billingUserAction = false;
+                }
+                @Override public void onCancelled() {
+                    // User cancelled the sheet: nothing changes.
                 }
             });
         }
@@ -731,7 +1224,16 @@ public class MainActivity extends Activity {
         updateProBadge();
     }
 
-    /** Watch Ads reward: PRO 24h, HMAC-locked. */
+    /** Subscription ended: clear tag, keep rewarded 24h. */
+    private void clearProSubscription() {
+        if (hasSubTag()) {
+            prefs().edit().remove("pro_sub_tag").apply();
+        }
+        updateProBadge();
+        scheduleProRefresh();
+    }
+
+    /** Watch Ads reward: PRO (no ads) 24h, HMAC-locked. */
     private void grantPro24h() {
         long until = Math.max(System.currentTimeMillis(),
                 validProUntil()) + 24L * 60 * 60 * 1000;
@@ -740,12 +1242,47 @@ public class MainActivity extends Activity {
                         Security.proTag(until, accountEmail()))
                 .apply();
         updateProBadge();
+        scheduleProRefresh();
     }
 
     /**
-     * Real AdMob adaptive banner at the top (Free plan only;
-     * hidden for PRO). AdsManager attaches the AdView after
-     * UMP consent + Mobile Ads init.
+     * Privacy-options entry (Settings / PRO / Watch Ads):
+     * shows the UMP form when required; otherwise retries
+     * consent and reports the current ads state.
+     */
+    private void openPrivacyOptions() {
+        ensureAdsAndBilling();
+        if (ads == null) return;
+        if (ads.privacyOptionsRequired()) {
+            ads.showPrivacyOptions(new AdsManager.Ready() {
+                @Override public void run(boolean adsAllowed) {
+                    updateProBadge();
+                    if (!adsAllowed) {
+                        toast(T("Ads មិនទាន់អនុញ្ញាតទេ។ បើកជម្រើសឯកជនភាព Ads ដើម្បីអនុញ្ញាត។"));
+                    }
+                }
+            });
+        } else {
+            ads.init(true, new AdsManager.Ready() {
+                @Override public void run(boolean adsAllowed) {
+                    updateProBadge();
+                    toast(adsAllowed ? adsNoteText()
+                            : T("Ads មិនទាន់អនុញ្ញាតទេ។ បើកជម្រើសឯកជនភាព Ads ដើម្បីអនុញ្ញាត។"));
+                }
+            });
+        }
+    }
+
+    /** Short honest ads note: test build vs real ads. */
+    private String adsNoteText() {
+        return AdsConfig.usingTestIds()
+                ? T("Ads សាកល្បងក្នុងជំនាន់នេះ — គ្មានចំណូលទេ")
+                : T("Ads ពិតពី Google AdMob — PRO គ្មាន Ads ទេ។");
+    }
+
+    /**
+     * AdMob adaptive banner at the top (Free only; hidden for
+     * PRO and on auth). Attached once, not reloaded per visit.
      */
     private View makeAdBanner() {
         bannerContainer = new FrameLayout(this);
@@ -771,15 +1308,15 @@ public class MainActivity extends Activity {
         col.addView(sectionTitle(T("Audio Editing  •  កែសម្លេង")));
         col.addView(tileRow(new View[]{
                 tile("TR", "Trim", T("កាត់ខ្លី"), 0xFF0E5E8A, 0xFF123A7A, OP_TRIM, false),
-                tile("MT", "Multi-track Edit", T("ច្រើនបទ"), 0xFF6B3A2A, 0xFF4A2A3A, OP_MULTI, true),
+                tile("MT", "Multi-track Edit", T("ច្រើនបទ"), 0xFF6B3A2A, 0xFF4A2A3A, OP_MULTI, false),
         }));
         col.addView(tileRow(new View[]{
                 tile("MG", "Merge", T("ភ្ជាប់គ្នា"), 0xFF0E4A4A, 0xFF123A5A, OP_MERGE, false),
-                tile("MX", "Mix", T("លាយសម្លេង"), 0xFF3A1B6B, 0xFF2A1B5A, OP_MIX, true),
-                tile("SP", "Split", T("បំបែក"), 0xFF0E4A6B, 0xFF123A6B, OP_SPLIT, true),
+                tile("MX", "Mix", T("លាយសម្លេង"), 0xFF3A1B6B, 0xFF2A1B5A, OP_MIX, false),
+                tile("SP", "Split", T("បំបែក"), 0xFF0E4A6B, 0xFF123A6B, OP_SPLIT, false),
         }));
         col.addView(tileRow(new View[]{
-                tile("IN", "Insert", T("បញ្ចូល"), 0xFF123A6B, 0xFF0E3A5A, OP_INSERT, true),
+                tile("IN", "Insert", T("បញ្ចូល"), 0xFF123A6B, 0xFF0E3A5A, OP_INSERT, false),
                 tile("VOL", "Volume Booster", T("បង្កើនសម្លេង"), 0xFF0E4A3A, 0xFF123A4A, OP_VOLUME, false),
                 spacer(),
         }));
@@ -787,26 +1324,26 @@ public class MainActivity extends Activity {
         col.addView(tileRow(new View[]{
                 tile("MP3", "Video to MP3", T("វីដេអូ → សម្លេង"), 0xFF4A1B5A, 0xFF3A1B6B, OP_V2MP3, false),
                 tile("MP4", "MP3 to Video", T("សម្លេង → វីដេអូ"), 0xFF6B4A1B, 0xFF5A3A2A, OP_MP32V, false),
-                tile("NR", "Noise Remover", T("ដកសម្លេងរំខាន"), 0xFF0E5A4A, 0xFF0E4A5A, OP_NOISE, true),
+                tile("NR", "Noise Remover", T("ដកសម្លេងរំខាន"), 0xFF0E5A4A, 0xFF0E4A5A, OP_NOISE, false),
         }));
         col.addView(tileRow(new View[]{
-                tile("WAV", "Convert to WAV", T("ប្តូរទៅ WAV"), 0xFF0E5A3A, 0xFF123A5A, OP_WAV, true),
-                tile("SM", "Sound Mastering", T("កែសម្លេងចុងក្រោយ"), 0xFF6B3A1B, 0xFF4A2A5A, OP_MASTER, true),
+                tile("WAV", "Convert to WAV", T("ប្តូរទៅ WAV"), 0xFF0E5A3A, 0xFF123A5A, OP_WAV, false),
+                tile("SM", "Sound Mastering", T("កែសម្លេងចុងក្រោយ"), 0xFF6B3A1B, 0xFF4A2A5A, OP_MASTER, false),
                 spacer(),
         }));
         col.addView(sectionTitle(T("Creative  •  ច្នៃប្រឌិត")));
         col.addView(tileRow(new View[]{
-                tile("EQ", "Equalizer", T("កែតាមប្រេកង់"), 0xFF6B4A1B, 0xFF4A2A3A, OP_EQ, true),
-                tile("TXT", "Text to Audio", T("អត្ថបទ→សម្លេង"), 0xFF5A1B4A, 0xFF3A1B6B, OP_TTS, true),
-                tile("STT", "Speech to Text", T("សម្លេង→អត្ថបទ"), 0xFF0E4A6B, 0xFF123A5A, OP_STT, true),
+                tile("EQ", "Equalizer", T("កែតាមប្រេកង់"), 0xFF6B4A1B, 0xFF4A2A3A, OP_EQ, false),
+                tile("TXT", "Text to Audio", T("អត្ថបទ→សម្លេង"), 0xFF5A1B4A, 0xFF3A1B6B, OP_TTS, false),
+                tile("STT", "Speech to Text", T("សម្លេង→អត្ថបទ"), 0xFF0E4A6B, 0xFF123A5A, OP_STT, false),
         }));
         col.addView(tileRow(new View[]{
-                tile("VC", "Voice Changer", T("ប្តូរសម្លេង"), 0xFF0E5A4A, 0xFF0E3A5A, OP_VOICE, true),
+                tile("VC", "Voice Changer", T("ប្តូរសម្លេង"), 0xFF0E5A4A, 0xFF0E3A5A, OP_VOICE, false),
                 tile("REC", "Recorder", T("ថតសម្លេង"), 0xFF6B2A1B, 0xFF4A1B3A, OP_REC, false),
                 spacer(),
         }));
         TextView note = new TextView(this);
-        note.setText(T("ចុចប៊ូតុងនីមួយៗ នឹងបើកផ្ទាំងរបស់វាដាច់ដោយឡែក។ PRO = មុខងារ PRO។ គំរោងឥតគិតថ្លៃ៖ មើល Ads សិន ទើបចូលផ្ទាំងការងារ។"));
+        note.setText(T("មុខងារទាំងអស់ឥតគិតថ្លៃ។ PRO = គ្មាន Ads។"));
         note.setTextColor(0xFF8A93B8);
         note.setTextSize(12);
         note.setPadding(0, dp(10), 0, 0);
@@ -828,7 +1365,10 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         for (View t : tiles) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(118), 1f);
+            // Wrap height (min 118dp on the tile) so long
+            // translations grow instead of clipping.
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             lp.setMargins(dp(4), dp(4), dp(4), dp(4));
             row.addView(t, lp);
         }
@@ -839,6 +1379,8 @@ public class MainActivity extends Activity {
 
     private View tile(String icon, String name, String khmer, int c1, int c2,
                       final String op, boolean premium) {
+        // premium is ignored: PRO = no ads only, every feature
+        // is free, so tiles carry no PRO badge.
         controlCount++;
         FrameLayout frame = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable(
@@ -847,6 +1389,8 @@ public class MainActivity extends Activity {
         frame.setBackground(bg);
         frame.setClickable(true);
         frame.setFocusable(true);
+        frame.setMinimumHeight(dp(118));
+        frame.setContentDescription(name);
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
         inner.setGravity(Gravity.CENTER);
@@ -877,36 +1421,23 @@ public class MainActivity extends Activity {
         nm.setTextSize(15);
         nm.setTypeface(Typeface.DEFAULT_BOLD);
         nm.setGravity(Gravity.CENTER);
+        nm.setPadding(dp(6), 0, dp(6), 0);
+        nm.setMaxLines(2);
         inner.addView(nm);
-        TextView kh = new TextView(this);
-        kh.setText(khmer);
-        kh.setTextColor(0xFFBFD0FF);
-        kh.setTextSize(12);
-        kh.setGravity(Gravity.CENTER);
-        inner.addView(kh);
+        // Subtitle only when it adds information (in English
+        // it would duplicate the tile name, e.g. Trim/Trim).
+        if (khmer != null && !khmer.equalsIgnoreCase(name)) {
+            TextView kh = new TextView(this);
+            kh.setText(khmer);
+            kh.setTextColor(0xFFBFD0FF);
+            kh.setTextSize(12);
+            kh.setGravity(Gravity.CENTER);
+            kh.setPadding(dp(6), 0, dp(6), dp(4));
+            kh.setMaxLines(2);
+            inner.addView(kh);
+        }
         frame.addView(inner, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        if (premium) {
-            // Gold PRO pill badge (text, not a crown glyph: the crown
-            // character renders as a tofu box on the Vivo Y21).
-            TextView pro = new TextView(this);
-            pro.setText("PRO");
-            pro.setTextColor(0xFF3A2A00);
-            pro.setTextSize(11);
-            pro.setTypeface(Typeface.DEFAULT_BOLD);
-            pro.setGravity(Gravity.CENTER);
-            pro.setPadding(dp(9), dp(3), dp(9), dp(3));
-            GradientDrawable proBg = new GradientDrawable(
-                    GradientDrawable.Orientation.LEFT_RIGHT,
-                    new int[]{0xFFFFC233, 0xFFFF8A3D});
-            proBg.setCornerRadius(dp(999));
-            pro.setBackground(proBg);
-            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            clp.gravity = Gravity.TOP | Gravity.END;
-            clp.setMargins(0, dp(8), dp(8), 0);
-            frame.addView(pro, clp);
-        }
         frame.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(final View v) {
                 v.setAlpha(0.55f);
@@ -914,7 +1445,6 @@ public class MainActivity extends Activity {
                     @Override public void run() { v.setAlpha(1f); }
                 }, 350);
                 busy(T("បើកផ្ទាំង ") + opName(op));
-                files.clear();
                 if (isPro()) {
                     openTool(op, false);
                 } else {
@@ -931,6 +1461,36 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
     private void busy(String actionKhmer) {
         // User request v1.16: no working panel/toast anywhere.
+    }
+
+    /** Register a button to grey out while a heavy job runs. */
+    private <T extends View> T registerBusyView(T v) {
+        busyViews.add(v);
+        v.setEnabled(!jobRunning.get());
+        v.setAlpha(jobRunning.get() ? 0.45f : 1f);
+        return v;
+    }
+
+    private void setBusyUi(boolean busyNow) {
+        for (View v : busyViews) {
+            v.setEnabled(!busyNow);
+            v.setAlpha(busyNow ? 0.45f : 1f);
+        }
+    }
+
+    /** Acquire the single heavy-job slot; false = already running
+     *  (double tap is ignored silently, no panel/toast). */
+    private boolean acquireJob() {
+        if (!jobRunning.compareAndSet(false, true)) return false;
+        setBusyUi(true);
+        return true;
+    }
+
+    private void releaseJob() {
+        jobRunning.set(false);
+        runOnUiThread(new Runnable() {
+            @Override public void run() { setBusyUi(false); }
+        });
     }
 
     private void toast(String msg) {
@@ -950,6 +1510,7 @@ public class MainActivity extends Activity {
         bg.setStroke(dp(1), CYAN);
         b.setBackground(bg);
         b.setPadding(dp(12), dp(10), dp(12), dp(10));
+        b.setMinimumHeight(dp(48));
         b.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(busyText);
@@ -972,6 +1533,7 @@ public class MainActivity extends Activity {
         bg.setCornerRadius(dp(16));
         b.setBackground(bg);
         b.setPadding(dp(16), dp(14), dp(16), dp(14));
+        b.setMinimumHeight(dp(48));
         b.setOnClickListener(action);
         return b;
     }
@@ -984,10 +1546,20 @@ public class MainActivity extends Activity {
         return "mp3".equals(format) ? ".mp3" : ".wav";
     }
 
-    private void writeFormat(AudioEngine.Pcm pcm, File f, String format)
-            throws Exception {
-        if ("mp3".equals(format)) Mp3Encoder.encode(pcm, f);
-        else writeFormat(pcm, f, format);
+    /**
+     * Write PCM to f's name atomically: temp file first, then
+     * rename to a unique name — never overwrites an existing
+     * file, and a failed export never deletes a previous good
+     * file. Returns the actual file written.
+     */
+    private File writeFormat(final AudioEngine.Pcm pcm, File f,
+                             final String format) throws Exception {
+        return OutputNames.writeUnique(f, new OutputNames.Writer() {
+            @Override public void write(File temp) throws Exception {
+                if ("mp3".equals(format)) Mp3Encoder.encode(pcm, temp);
+                else AudioEngine.writeWav(pcm, temp);
+            }
+        });
     }
 
     /**
@@ -1003,18 +1575,18 @@ public class MainActivity extends Activity {
         wrap.addView(lab);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        Button mp3 = saveButton(T("រក្សាទុកជា MP3"), new View.OnClickListener() {
+        Button mp3 = registerBusyView(saveButton(T("រក្សាទុកជា MP3"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(T("រក្សាទុកជា MP3"));
                 action.start("mp3");
             }
-        });
-        Button wav = saveButton(T("រក្សាទុកជា WAV"), new View.OnClickListener() {
+        }));
+        Button wav = registerBusyView(saveButton(T("រក្សាទុកជា WAV"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(T("រក្សាទុកជា WAV"));
                 action.start("wav");
             }
-        });
+        }));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.setMargins(0, 0, dp(6), 0);
@@ -1027,6 +1599,24 @@ public class MainActivity extends Activity {
         return wrap;
     }
 
+    /** Single Save-as-WAV button (Convert to WAV screen: an MP3
+     *  button there would be misleading). */
+    private View saveWavButton(final FormatAction action) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        TextView lab = label(T("រក្សាទុកជា៖"));
+        lab.setPadding(0, dp(12), 0, dp(6));
+        wrap.addView(lab);
+        wrap.addView(registerBusyView(saveButton(T("រក្សាទុកជា WAV"),
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                busy(T("រក្សាទុកជា WAV"));
+                action.start("wav");
+            }
+        })));
+        return wrap;
+    }
+
     private Button smallBtn(String text, final String busyText,
                             final View.OnClickListener action) {
         controlCount++;
@@ -1034,6 +1624,8 @@ public class MainActivity extends Activity {
         b.setText(text);
         b.setTextSize(13);
         b.setTextColor(CYAN);
+        b.setMinimumWidth(dp(48));
+        b.setMinimumHeight(dp(48));
         b.setBackgroundColor(Color.TRANSPARENT);
         b.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -1166,6 +1758,7 @@ public class MainActivity extends Activity {
         e.setText(value);
         e.setTextColor(Color.WHITE);
         e.setSingleLine(true);
+        e.setMinimumHeight(dp(48));
         return e;
     }
 
@@ -1176,6 +1769,7 @@ public class MainActivity extends Activity {
         e.setHintTextColor(0xFF6E7BB0);
         e.setTextColor(Color.WHITE);
         e.setSingleLine(true);
+        e.setMinimumHeight(dp(48));
         return e;
     }
 
@@ -1185,6 +1779,7 @@ public class MainActivity extends Activity {
         c.setText(text);
         c.setTextColor(Color.WHITE);
         c.setTextSize(14);
+        c.setMinimumHeight(dp(48));
         c.setChecked(checked);
         c.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { }
@@ -1201,6 +1796,7 @@ public class MainActivity extends Activity {
         SeekBar sb = new SeekBar(this);
         sb.setMax(max);
         sb.setProgress(progress);
+        sb.setTag(new Object[]{lab, labelFmt});
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
                 lab.setText(String.format(Locale.US, labelFmt, p));
@@ -1221,6 +1817,7 @@ public class MainActivity extends Activity {
             rb.setText(options[i]);
             rb.setTextColor(Color.WHITE);
             rb.setTextSize(14);
+            rb.setMinimumHeight(dp(48));
             rb.setId(i + 1);
             rg.addView(rb);
         }
@@ -1240,24 +1837,199 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String fileName(Uri uri) {
-        if (uri == null) return T("មិនទាន់ជ្រើស");
-        Cursor c = null;
-        try {
-            c = getContentResolver().query(uri, null, null, null, null);
-            if (c != null && c.moveToFirst()) {
-                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0) {
-                    String n = c.getString(idx);
-                    if (n != null && !n.isEmpty()) return n;
+    /**
+     * Duration for time sliders: probed duration, or a generous
+     * cap (15:00, the decode limit) when probing fails — never
+     * 1 s, which would cap the slider and truncate the tail.
+     * Export clamps to the real duration after decoding.
+     */
+    private double sliderDurationSec(Uri uri) {
+        if (uri == null) return 60;
+        double dur = probeDur(uri);
+        return dur > 0 ? dur : AudioEngine.MAX_DURATION_SEC;
+    }
+
+    /**
+     * Cached probe {durationSec, sampleRate, channels}, or
+     * {-1,-1,-1} while loading. Probing (extractor/retriever)
+     * runs on the io executor, never the UI thread; when it
+     * lands, the current tool screen rebuilds once (settings,
+     * text and scroll preserved, time sliders rescaled) so
+     * durations/rates become truthful. Generation + op + slot
+     * checks keep stale results from touching a new screen.
+     */
+    private double[] probeInfo(Uri uri) {
+        if (uri == null) return new double[]{-1, -1, -1};
+        double[] info = probeCache.get(uri.toString());
+        if (info != null) return info;
+        requestProbe(uri);
+        return new double[]{-1, -1, -1};
+    }
+
+    /** Blocking probe for background threads (export jobs). */
+    private double[] probeInfoBlocking(Uri uri) {
+        if (uri == null) return new double[]{-1, -1, -1};
+        String key = uri.toString();
+        double[] info = probeCache.get(key);
+        if (info == null) {
+            info = new double[]{
+                    AudioEngine.probeDurationSec(this, uri),
+                    AudioEngine.probeSampleRate(this, uri),
+                    AudioEngine.probeChannels(this, uri)};
+            if (probeCache.size() > 64) probeCache.clear();
+            probeCache.put(key, info);
+        }
+        return info;
+    }
+
+    private void requestProbe(final Uri uri) {
+        final String key = uri.toString();
+        if (!probePending.add(key)) return;
+        final String opAtStart = currentOp;
+        final int gen = probeGeneration.get();
+        safeIo(new Runnable() {
+            @Override public void run() {
+                probeInfoBlocking(uri);
+                probePending.remove(key);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (gen != probeGeneration.get()) return;
+                        if (opAtStart == null
+                                || !opAtStart.equals(currentOp)) return;
+                        if (!isToolOp(currentOp)) return;
+                        boolean stillChosen = false;
+                        for (Uri u : files) {
+                            if (uri.equals(u)) stillChosen = true;
+                        }
+                        if (!stillChosen) return;
+                        restoreScaleSliders = true;
+                        try { openTool(currentOp, true); }
+                        finally { restoreScaleSliders = false; }
+                    }
+                });
+            }
+        });
+    }
+
+    private double probeDur(Uri uri) { return probeInfo(uri)[0]; }
+    private int probeRate(Uri uri) { return (int) probeInfo(uri)[1]; }
+    private int probeCh(Uri uri) { return (int) probeInfo(uri)[2]; }
+
+    /** Slider steps (x0.1 s) covering dur without truncating the
+     *  tail: ceil, so the last partial 0.1 s is reachable. */
+    private int sliderSteps(double dur) {
+        return LiveDsp.sliderSteps(dur);
+    }
+
+    /**
+     * Two-way bind a seconds number field to a x0.1 s slider:
+     * typing applies immediately (no extra button), dragging the
+     * slider updates the field. Preview sync reads the slider,
+     * so both stay truthful.
+     */
+    private void bindSecondsField(final EditText field, final SeekBar sb) {
+        final boolean[] updating = new boolean[1];
+        final Object[] tag = (Object[]) sb.getTag();
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p,
+                                                  boolean fromUser) {
+                if (tag != null) {
+                    ((TextView) tag[0]).setText(String.format(
+                            Locale.US, (String) tag[1], p));
+                }
+                if (!updating[0] && !restoringState) {
+                    updating[0] = true;
+                    field.setText(String.format(Locale.US, "%.1f", p / 10.0));
+                    updating[0] = false;
                 }
             }
-        } catch (Exception ignored) {
-        } finally {
-            if (c != null) c.close();
-        }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        field.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c,
+                    int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c,
+                    int a, int b, int d) { }
+            @Override public void afterTextChanged(Editable e) {
+                if (updating[0] || restoringState) return;
+                try {
+                    double sec = Double.parseDouble(e.toString().trim());
+                    if (Double.isNaN(sec) || Double.isInfinite(sec)) return;
+                    int progress = (int) Math.round(sec * 10);
+                    progress = Math.max(0, Math.min(sb.getMax(), progress));
+                    if (progress != sb.getProgress()) {
+                        updating[0] = true;
+                        sb.setProgress(progress);
+                        updating[0] = false;
+                    }
+                } catch (Exception ignored) {
+                    // Partial typing ("1.") — wait for a full number.
+                }
+            }
+        });
+    }
+
+    /** Display name from cache, else a placeholder segment;
+     *  the provider query runs off the UI thread. */
+    private String fileName(Uri uri) {
+        if (uri == null) return T("មិនទាន់ជ្រើស");
+        String cached = nameCache.get(uri.toString());
+        if (cached != null) return cached;
+        requestFileName(uri, null, null);
         String seg = uri.getLastPathSegment();
         return seg != null ? seg : T("ឯកសារ");
+    }
+
+    /** Fill label (prefix + name) when the query returns, only
+     *  if that label is still on the current screen. */
+    private void requestFileName(final Uri uri,
+            final TextView label, final String prefix) {
+        final String key = uri.toString();
+        if (nameCache.containsKey(key)) {
+            if (label != null) {
+                label.setText(prefix + nameCache.get(key));
+            }
+            return;
+        }
+        final String opAtStart = currentOp;
+        safeIo(new Runnable() {
+            @Override public void run() {
+                String name = null;
+                Cursor c = null;
+                try {
+                    c = getContentResolver().query(uri,
+                            new String[]{OpenableColumns.DISPLAY_NAME},
+                            null, null, null);
+                    if (c != null && c.moveToFirst()) {
+                        int idx = c.getColumnIndex(
+                                OpenableColumns.DISPLAY_NAME);
+                        if (idx >= 0) name = c.getString(idx);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (c != null) c.close();
+                }
+                if (name == null || name.isEmpty()) {
+                    String seg = uri.getLastPathSegment();
+                    name = seg != null ? seg : T("ឯកសារ");
+                }
+                if (nameCache.size() > 128) nameCache.clear();
+                nameCache.put(key, name);
+                if (label == null) return;
+                final String done = name;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (opAtStart == null
+                                ? currentOp != null
+                                : !opAtStart.equals(currentOp)) return;
+                        label.setText(prefix + done);
+                    }
+                });
+            }
+        });
     }
 
     private String fmtSec(double sec) {
@@ -1266,6 +2038,11 @@ public class MainActivity extends Activity {
         double s = sec - m * 60;
         return m > 0 ? String.format(Locale.US, "%d:%04.1f", m, s)
                 : String.format(Locale.US, T("%.1f វិនាទី"), sec);
+    }
+
+    /** The isolated slot list for one tool. */
+    private List<Uri> slotsFor(String op) {
+        return toolFiles.slotsFor(op);
     }
 
     private Uri fileAt(int slot) {
@@ -1283,7 +2060,12 @@ public class MainActivity extends Activity {
         return n;
     }
 
-    /** File slot row: name + pick button. Rebuilds screen after pick. */
+    /**
+     * File slot row: name + pick button. Name/duration load
+     * async (no UI blocking); picking rebuilds the screen with
+     * sliders/text/scroll preserved. A short All-files button
+     * covers files the mime filter greys out.
+     */
     private View fileSlotRow(final int slot, String slotLabel, final String mime,
                              final String pickTitle) {
         LinearLayout row = new LinearLayout(this);
@@ -1291,10 +2073,15 @@ public class MainActivity extends Activity {
         Uri uri = fileAt(slot);
         TextView name = label(slotLabel + T("៖ ") + fileName(uri));
         row.addView(name);
+        if (uri != null) {
+            requestFileName(uri, name, slotLabel + T("៖ "));
+        }
         if (uri != null && !mime.startsWith("image")) {
-            double dur = AudioEngine.probeDurationSec(this, uri);
+            double dur = probeDur(uri); // async; rebuilds when ready
             if (dur > 0) row.addView(mutedLabel(T("រយៈពេល៖ ") + fmtSec(dur)));
         }
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
         Button pick = actionButton(uri == null ? T("ជ្រើសឯកសារ") : T("ប្តូរឯកសារ"),
                 T("បើកជ្រើស ") + slotLabel, new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -1302,16 +2089,45 @@ public class MainActivity extends Activity {
                 pickFile(mime, pickTitle);
             }
         });
-        row.addView(pick);
+        btns.addView(pick, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btns.addView(smallBtn(T("ឯកសារទាំងអស់"), T("ឯកសារទាំងអស់"),
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                pendingPickSlot = slot;
+                pickAllFiles(pickTitle);
+            }
+        }), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(btns);
         return row;
+    }
+
+    /** Unfiltered picker: valid files are never greyed out. */
+    private void pickAllFiles(String title) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(Intent.createChooser(i, title), REQ_PICK);
+        } catch (Exception e) {
+            toast(T("បើកជ្រើសឯកសារមិនបានទេ"));
+        }
     }
 
     private void pickFile(String type, String title) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType(type);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         if ("*/*".equals(type)) {
-            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"audio/*", "video/*"});
+            // Trim/WAV: audio + video, nothing greyed that plays.
+            i.putExtra(Intent.EXTRA_MIME_TYPES,
+                    new String[]{"audio/*", "video/*"});
         }
         try {
             startActivityForResult(Intent.createChooser(i, title), REQ_PICK);
@@ -1323,72 +2139,439 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SAVE_AS) {
+            final File src = pendingSaveAs;
+            pendingSaveAs = null;
+            if (resultCode != RESULT_OK || data == null
+                    || data.getData() == null || src == null) return;
+            final Uri dest = data.getData();
+            takePersistable(data);
+            safeIo(new Runnable() {
+                @Override public void run() {
+                    boolean ok = false;
+                    InputStream in = null;
+                    OutputStream out = null;
+                    try {
+                        in = new FileInputStream(src);
+                        out = getContentResolver()
+                                .openOutputStream(dest, "wt");
+                        if (out == null) throw new java.io.IOException();
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        out.flush();
+                        ok = true;
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (in != null) try { in.close(); } catch (Exception ignored) { }
+                        if (out != null) try { out.close(); } catch (Exception ignored) { }
+                    }
+                    final boolean done = ok;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            toast(done ? T("រក្សាទុកទៅឯកសាររួចហើយ")
+                                    : T("រក្សាទុកទៅឯកសារមិនបានទេ"));
+                        }
+                    });
+                }
+            });
+            return;
+        }
         if (requestCode != REQ_PICK) return;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             toast(T("មិនបានជ្រើសឯកសារទេ"));
             return;
         }
-        try {
-            getContentResolver().takePersistableUriPermission(data.getData(),
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (Exception ignored) { }
+        takePersistable(data);
         if (pendingPickSlot >= 0) setFileAt(pendingPickSlot, data.getData());
         pendingPickSlot = -1;
         toast(T("ជ្រើសឯកសារហើយ ") + fileName(data.getData()));
+        // Rebuild with sliders/text/scroll preserved (snapshot).
         if (currentOp != null) openTool(currentOp, true);
+    }
+
+    /** Take the persistable grant only when the provider
+     *  offered it, with exactly the flags it granted, so picked
+     *  files stay readable after reboot/process death. */
+    private void takePersistable(Intent data) {
+        try {
+            int flags = data.getFlags()
+                    & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            if ((data.getFlags()
+                    & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0
+                    && flags != 0 && data.getData() != null) {
+                getContentResolver().takePersistableUriPermission(
+                        data.getData(), flags);
+            }
+        } catch (Exception ignored) { }
     }
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
+        captureToolState();
         outState.putString("currentOp", currentOp);
+        outState.putString("filesOp", "language".equals(currentOp)
+                && langReturnOp != null ? langReturnOp : currentOp);
         ArrayList<String> uris = new ArrayList<String>();
         for (Uri u : files) uris.add(u == null ? "" : u.toString());
         outState.putStringArrayList("files", uris);
         outState.putInt("pendingPickSlot", pendingPickSlot);
         outState.putBoolean("langFromAuth", langFromAuth);
+        outState.putString("langReturnOp", langReturnOp);
+        outState.putInt("watchAdsWatched", watchAdsWatched);
+        // Tool/settings snapshots survive language recreate.
+        ArrayList<String> snapOps = new ArrayList<String>();
+        for (Map.Entry<String, List<int[]>> e : snapControls.entrySet()) {
+            StringBuilder sb = new StringBuilder(e.getKey());
+            for (int[] a : e.getValue()) {
+                sb.append('|').append(a[0]).append(',')
+                        .append(a[1]).append(',').append(a[2]);
+            }
+            snapOps.add(sb.toString());
+            List<String> texts = snapTexts.get(e.getKey());
+            outState.putStringArrayList("snapTexts_" + e.getKey(),
+                    texts == null ? new ArrayList<String>()
+                            : new ArrayList<String>(texts));
+        }
+        outState.putStringArrayList("snapOps", snapOps);
+        // Scroll positions + recorder state survive rotation /
+        // process death (text/sliders ride the snapshots above).
+        ArrayList<String> scrolls = new ArrayList<String>();
+        for (Map.Entry<String, Integer> e : scrollByOp.entrySet()) {
+            scrolls.add(e.getKey() + "|" + e.getValue());
+        }
+        outState.putStringArrayList("scrolls", scrolls);
+        outState.putBoolean("wasRecording", recording);
+        outState.putString("recPartName",
+                recFile == null ? null : recFile.getName());
     }
 
     private void restoreState(Bundle saved) {
         if (saved == null) return;
         currentOp = saved.getString("currentOp");
         ArrayList<String> uris = saved.getStringArrayList("files");
-        if (uris != null) {
-            files.clear();
-            for (String u : uris) files.add(u == null || u.isEmpty() ? null : Uri.parse(u));
+        String filesOp = saved.getString("filesOp");
+        if (uris != null && filesOp != null) {
+            List<Uri> slots = slotsFor(filesOp);
+            slots.clear();
+            for (String u : uris) slots.add(u == null || u.isEmpty() ? null : Uri.parse(u));
+            files = slots;
         }
         pendingPickSlot = saved.getInt("pendingPickSlot", -1);
         langFromAuth = saved.getBoolean("langFromAuth", false);
+        langReturnOp = saved.getString("langReturnOp");
+        watchAdsWatched = WatchAds.clampWatched(
+                saved.getInt("watchAdsWatched", 0));
+        ArrayList<String> snapOps = saved.getStringArrayList("snapOps");
+        if (snapOps != null) {
+            for (String line : snapOps) {
+                String[] parts = line.split("\\|");
+                if (parts.length == 0) continue;
+                List<int[]> snap = new ArrayList<int[]>();
+                for (int i = 1; i < parts.length; i++) {
+                    String[] n = parts[i].split(",");
+                    if (n.length == 3) {
+                        try {
+                            snap.add(new int[]{Integer.parseInt(n[0]),
+                                    Integer.parseInt(n[1]),
+                                    Integer.parseInt(n[2])});
+                        } catch (Exception ignored) { }
+                    }
+                }
+                snapControls.put(parts[0], snap);
+                ArrayList<String> texts =
+                        saved.getStringArrayList("snapTexts_" + parts[0]);
+                if (texts != null) snapTexts.put(parts[0], texts);
+            }
+        }
+        ArrayList<String> scrolls = saved.getStringArrayList("scrolls");
+        if (scrolls != null) {
+            for (String line : scrolls) {
+                int bar = line.lastIndexOf('|');
+                if (bar > 0) {
+                    try {
+                        scrollByOp.put(line.substring(0, bar),
+                                Integer.parseInt(line.substring(bar + 1)));
+                    } catch (Exception ignored) { }
+                }
+            }
+        }
+        // wasRecording: onDestroy finalized the file before
+        // rotation; after process death the .part file is
+        // cleaned at startup with a message. Nothing to resume
+        // silently here.
     }
 
     // ---- Preview playback ----
+    private boolean isToolOp(String op) {
+        return op != null && !op.startsWith("auth_")
+                && !"language".equals(op) && !"watchads".equals(op)
+                && !"settings".equals(op) && !"pro".equals(op);
+    }
+
+    /** Snapshot slider/checkbox/radio/text state of the current
+     *  tool screen so a rebuild (picker, ad, navigation) restores
+     *  the user's settings instead of resetting them. */
+    private void captureToolState() {
+        if (currentOp != null && toolView != null) {
+            scrollByOp.put(currentOp, toolView.getScrollY());
+        }
+        if ((!isToolOp(currentOp) && !"settings".equals(currentOp)
+                && !(currentOp != null
+                        && currentOp.startsWith("auth_")))
+                || toolView == null) return;
+        List<View> controls = new ArrayList<View>();
+        collectControls(toolView, controls);
+        List<int[]> snap = new ArrayList<int[]>();
+        List<String> texts = new ArrayList<String>();
+        for (View v : controls) {
+            if (v instanceof SeekBar) {
+                SeekBar sb = (SeekBar) v;
+                snap.add(new int[]{0, sb.getProgress(), sb.getMax()});
+            } else if (v instanceof CheckBox) {
+                snap.add(new int[]{1, ((CheckBox) v).isChecked() ? 1 : 0, 0});
+            } else if (v instanceof RadioGroup) {
+                snap.add(new int[]{2,
+                        ((RadioGroup) v).getCheckedRadioButtonId(), 0});
+            } else if (v instanceof EditText) {
+                snap.add(new int[]{3, texts.size(), 0});
+                EditText et = (EditText) v;
+                boolean password = (et.getInputType()
+                        & InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0
+                        || (et.getInputType()
+                        & InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                        != 0;
+                // Never snapshot passwords.
+                texts.add(password ? "" : et.getText().toString());
+            }
+        }
+        snapControls.put(currentOp, snap);
+        snapTexts.put(currentOp, texts);
+    }
+
+    private void collectControls(View v, List<View> out) {
+        if (v instanceof SeekBar || v instanceof CheckBox
+                || v instanceof RadioGroup || v instanceof EditText) {
+            out.add(v);
+            if (v instanceof RadioGroup) return; // children are buttons
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++)
+                collectControls(g.getChildAt(i), out);
+        }
+    }
+
+    private void restoreToolState(String op) {
+        List<int[]> snap = snapControls.get(op);
+        if (snap == null || toolView == null) return;
+        List<View> controls = new ArrayList<View>();
+        collectControls(toolView, controls);
+        if (controls.size() != snap.size()) return; // layout changed
+        List<String> texts = snapTexts.get(op);
+        restoringState = true;
+        try {
+            for (int i = 0; i < controls.size(); i++) {
+                View v = controls.get(i);
+                int[] s = snap.get(i);
+                if (s[0] == 0 && v instanceof SeekBar) {
+                    SeekBar sb = (SeekBar) v;
+                    if (sb.getMax() == s[2]) {
+                        sb.setProgress(s[1]);
+                    } else if (restoreScaleSliders && s[2] > 0) {
+                        // Probe landed: rescale time sliders so
+                        // the chosen fraction (end = full) stays.
+                        sb.setProgress((int) Math.round(
+                                (double) s[1] * sb.getMax() / s[2]));
+                    }
+                    // Else range changed with a new file: keep
+                    // the new screen's defaults.
+                } else if (s[0] == 1 && v instanceof CheckBox) {
+                    ((CheckBox) v).setChecked(s[1] == 1);
+                } else if (s[0] == 2 && v instanceof RadioGroup) {
+                    if (s[1] > 0) ((RadioGroup) v).check(s[1]);
+                } else if (s[0] == 3 && v instanceof EditText
+                        && texts != null && s[1] < texts.size()) {
+                    ((EditText) v).setText(texts.get(s[1]));
+                }
+            }
+        } finally {
+            restoringState = false;
+        }
+    }
+
+    /** Cancel a queued/in-flight preview load: it must never start
+     *  playing after the user has moved on. */
+    private void cancelPendingLive() {
+        liveGeneration++;
+        liveLoadingKey = null;
+    }
+
     private void stopLive() {
+        cancelPendingLive();
+        masterPendingSig = "";
         liveHandler.removeCallbacksAndMessages(null);
-        if (live != null) { live.stop(); live = null; }
-        liveSync = null; liveKey = null;
+        if (live != null) {
+            if (liveKey != null) {
+                savedLiveKey = liveKey;
+                savedLivePosSec = live.positionSec();
+            }
+            live.stop();
+            live = null;
+        }
+        liveSync = null; liveKey = null; liveParams = null;
+    }
+
+    /** Pause preview + media player, keeping position/settings. */
+    private void pausePlayer() {
+        liveHandler.removeCallbacksAndMessages(null);
+        masterPendingSig = "";
+        if (live != null) live.pause();
+        if (player != null) {
+            try {
+                if (player.isPlaying()) player.pause();
+            } catch (Exception ignored) { }
+        }
     }
 
     private void stopPlayer() {
         stopLive();
+        releasePlayer();
+    }
+
+    private void releasePlayer() {
+        playerGeneration.incrementAndGet();
         if (player != null) {
             try { player.stop(); } catch (Exception ignored) { }
             try { player.release(); } catch (Exception ignored) { }
             player = null;
         }
+        abandonAudioFocus();
     }
 
-    private void playPreview(Uri uri, double fromSec) {
-        stopPlayer();
-        if (uri == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
+    private void requestAudioFocus() {
+        if (focusHeld) return;
         try {
-            player = new MediaPlayer();
-            player.setDataSource(this, uri);
-            player.prepare();
-            if (fromSec > 0) player.seekTo((int) (fromSec * 1000));
-            player.start();
+            if (audioManager == null)
+                audioManager = (AudioManager)
+                        getSystemService(Context.AUDIO_SERVICE);
+            if (audioManager == null) return;
+            AudioManager.OnAudioFocusChangeListener change =
+                    new AudioManager.OnAudioFocusChangeListener() {
+                @Override public void onAudioFocusChange(int focusChange) {
+                    if (focusChange == AudioManager.AUDIOFOCUS_LOSS
+                            || focusChange
+                                    == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                            || focusChange == AudioManager
+                                    .AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                        focusHeld = false;
+                        // Call / other app: pause playback and TTS
+                        // preview; a recording finalizes cleanly.
+                        if (recording) finalizeRecording(true, false);
+                        pausePlayer();
+                        if (tts != null && !ttsSaving) {
+                            try { tts.stop(); } catch (Exception ignored) { }
+                        }
+                    }
+                }
+            };
+            int result;
+            if (Build.VERSION.SDK_INT >= 26) {
+                focusRequest = new AudioFocusRequest.Builder(
+                        AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(
+                                        AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build())
+                        .setOnAudioFocusChangeListener(change)
+                        .build();
+                result = audioManager.requestAudioFocus(focusRequest);
+            } else {
+                result = audioManager.requestAudioFocus(change,
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.AUDIOFOCUS_GAIN);
+            }
+            focusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager == null || !focusHeld) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && focusRequest != null)
+                audioManager.abandonAudioFocusRequest(focusRequest);
+            else
+                audioManager.abandonAudioFocus(null);
+        } catch (Exception ignored) {
+        }
+        focusHeld = false;
+    }
+
+    /**
+     * Play a file/result immediately, prepareAsync so the UI
+     * never blocks. Generation token: a stale prepare never
+     * starts after Stop / navigation / a newer play. Completion
+     * and error both release the player and audio focus.
+     */
+    private void playPreview(Uri uri, final double fromSec) {
+        cancelPendingLive();
+        if (live != null) stopLive();
+        releasePlayer();
+        if (uri == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
+        final int gen = playerGeneration.incrementAndGet();
+        try {
+            requestAudioFocus();
+            final MediaPlayer mp = new MediaPlayer();
+            player = mp;
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build());
+            mp.setDataSource(this, uri);
+            mp.setOnCompletionListener(
+                    new MediaPlayer.OnCompletionListener() {
+                @Override public void onCompletion(MediaPlayer m) {
+                    if (gen == playerGeneration.get()) releasePlayer();
+                }
+            });
+            mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override public boolean onError(MediaPlayer m,
+                        int what, int extra) {
+                    if (gen == playerGeneration.get()) {
+                        releasePlayer();
+                        if (!isFinishing() && !isDestroyed()) {
+                            toast(T("ចាក់មិនបានទេ"));
+                        }
+                    }
+                    return true;
+                }
+            });
+            mp.setOnPreparedListener(
+                    new MediaPlayer.OnPreparedListener() {
+                @Override public void onPrepared(MediaPlayer m) {
+                    if (gen != playerGeneration.get()
+                            || isFinishing() || isDestroyed()) {
+                        try { m.release(); } catch (Exception ignored) { }
+                        return;
+                    }
+                    try {
+                        if (fromSec > 0) {
+                            m.seekTo((int) (fromSec * 1000));
+                        }
+                        m.start();
+                    } catch (Exception e) {
+                        releasePlayer();
+                    }
+                }
+            });
+            mp.prepareAsync();
         } catch (Exception e) {
             toast(T("ចាក់មិនបានទេ៖ ") + e.getMessage());
-            stopPlayer();
+            releasePlayer();
         }
     }
 
@@ -1404,17 +2587,49 @@ public class MainActivity extends Activity {
         return row;
     }
 
+    /** Preview applies the same measured-peak normalize as export
+     *  when the toggle is on (default off everywhere). */
+    private void wireNormalize(CheckBox normalize,
+                               final LiveDsp.Params lp) {
+        lp.normalizeOn = normalize.isChecked();
+        normalize.setOnCheckedChangeListener(
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(
+                    android.widget.CompoundButton b, boolean checked) {
+                lp.normalizeOn = checked;
+            }
+        });
+    }
+
+    private String liveKeyFor(int[] slots) {
+        StringBuilder kb = new StringBuilder();
+        for (int sl : slots)
+            kb.append(sl).append('=').append(fileAt(sl)).append(';');
+        return kb.toString();
+    }
 
     /**
-     * Live preview row (v1.15): Play/Pause + Stop + A/B effect toggle
-     * + seek. Controls on the screen write into params via sync
-     * (polled every 100 ms while playing), so changes are heard
-     * immediately mid-playback, position never resets.
+     * Live preview row: Play/Pause + Stop + A/B effect toggle +
+     * seek. Controls write into params via sync (polled while the
+     * preview exists), so changes are heard immediately during
+     * playback, position never resets. If a preview for the same
+     * files already exists (picker/ad/navigation return), it is
+     * adopted with its position instead of reloading.
      */
     private View liveRow(final int[] slots, final LiveDsp.Params params,
                          final Runnable sync) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
+        String key = liveKeyFor(slots);
+        boolean adopted = false;
+        if (live != null && key.equals(liveKey)) {
+            live.setParams(params);
+            liveParams = params;
+            liveSync = sync;
+            adopted = true;
+        } else if (live != null) {
+            stopLive(); // different files/tool: release old preview
+        }
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         final Button playBtn = smallBtn(T("ចាក់សាក"), T("ចាក់សាក"),
@@ -1433,13 +2648,16 @@ public class MainActivity extends Activity {
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 stopLive();
+                savedLivePosSec = -1;
             }
         }), new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        final CheckBox ab = toggle(T("បើក Effect (A/B)"), true);
-        ab.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                params.bypass = !ab.isChecked();
+        final CheckBox ab = toggle(T("បើក Effect (A/B)"), !params.bypass);
+        ab.setOnCheckedChangeListener(
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(
+                    android.widget.CompoundButton b, boolean checked) {
+                params.bypass = !checked;
             }
         });
         row.addView(ab, new LinearLayout.LayoutParams(0,
@@ -1457,9 +2675,17 @@ public class MainActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar sb) { }
         });
         wrap.addView(seek);
+        LinearLayout posRow = new LinearLayout(this);
+        posRow.setOrientation(LinearLayout.HORIZONTAL);
         final TextView pos = mutedLabel("0:00 / 0:00");
-        wrap.addView(pos);
+        posRow.addView(pos, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Short cap label: preview plays at most the first 8:00
+        // (less per track when several tracks are loaded).
+        posRow.addView(mutedLabel("Preview max 8:00"));
+        wrap.addView(posRow);
         liveSeek = seek; livePos = pos;
+        if (adopted) startLivePolling();
         return wrap;
     }
 
@@ -1467,29 +2693,56 @@ public class MainActivity extends Activity {
         liveHandler.removeCallbacksAndMessages(null);
         liveHandler.post(new Runnable() {
             @Override public void run() {
-                if (live == null) return;
+                LivePreview cur = live;
+                if (cur == null || cur.isDisposed()) return;
                 if (liveSync != null) liveSync.run();
+                cur.maybeRemeasure();
                 if (liveSeek != null && livePos != null) {
-                    double d = live.durationSec(), at = live.positionSec();
+                    double d = cur.durationSec(), at = cur.positionSec();
                     if (d > 0) liveSeek.setProgress((int) (1000 * at / d));
                     livePos.setText(fmtSec(at) + " / " + fmtSec(d));
                 }
-                liveHandler.postDelayed(this, 100);
+                // Poll only while playing: paused/ended previews
+                // do not spin the UI thread forever. Play paths
+                // restart polling and re-sync settings first.
+                if (cur.isPlaying()) {
+                    liveHandler.postDelayed(this, 50);
+                }
             }
         });
     }
 
+    /** Per-track preview decode cap: 8:00 for one track, less when
+     *  several tracks share the preview memory budget. */
+    private double previewCapSec(int trackCount) {
+        return Math.min(LivePreview.MAX_MINUTES * 60,
+                720.0 / Math.max(1, trackCount));
+    }
+
+    /**
+     * Reload the preview in a new format (Convert target changed,
+     * Multi mute changed the best format), preserving position.
+     * If it was paused, just release it: the next Play loads the
+     * new format at the saved position.
+     */
+    private void reloadLive(int[] slots, LiveDsp.Params params,
+                            Runnable sync) {
+        if (live == null || liveParams != params) return;
+        double pos = live.positionSec();
+        boolean wasPlaying = live.isPlaying();
+        stopLive();
+        if (wasPlaying) {
+            savedLivePosSec = -1;
+            startLive(slots, params, sync, pos);
+        }
+    }
+
     private void startLive(final int[] slots, final LiveDsp.Params params,
                            final Runnable sync, final double fromSec) {
-        final StringBuilder kb = new StringBuilder();
         boolean any = false;
-        for (int sl : slots) {
-            Uri u = fileAt(sl);
-            kb.append(sl).append('=').append(u).append(';');
-            if (u != null) any = true;
-        }
+        for (int sl : slots) if (fileAt(sl) != null) any = true;
         if (!any) { toast(T("ជ្រើសឯកសារសិន")); return; }
-        final String key = kb.toString();
+        final String key = liveKeyFor(slots);
         if (live != null && params == liveParams && key.equals(liveKey)) {
             liveSync = sync;
             if (sync != null) sync.run();
@@ -1498,18 +2751,43 @@ public class MainActivity extends Activity {
             startLivePolling();
             return;
         }
-        stopPlayer();
-        final ProgressDialog pd = showProgress("");
-        new Thread(new Runnable() {
+        if (key.equals(liveLoadingKey)) return; // double tap: one load
+        if (sync != null) sync.run();
+        final int gen = ++liveGeneration;
+        liveLoadingKey = key;
+        final String opAtStart = currentOp;
+        final double capSec = previewCapSec(slots.length);
+        safeHeavy(new Runnable() {
             @Override public void run() {
                 try {
+                    if (live != null && key.equals(liveKey)) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (gen == liveGeneration)
+                                    liveLoadingKey = null;
+                                if (live != null) {
+                                    live.setParams(params);
+                                    liveParams = params;
+                                    liveSync = sync;
+                                    if (sync != null) sync.run();
+                                    live.play();
+                                    startLivePolling();
+                                }
+                            }
+                        });
+                        return;
+                    }
                     java.util.List<AudioEngine.Pcm> pcms =
                             new java.util.ArrayList<AudioEngine.Pcm>();
                     java.util.List<Integer> slotList =
                             new java.util.ArrayList<Integer>();
                     for (int sl : slots) {
-                        if (fileAt(sl) == null) continue;
-                        pcms.add(decodeSlot(sl));
+                        Uri u = fileAt(sl);
+                        if (u == null) continue;
+                        // Cap applied during decode: the rest of a
+                        // long file is never decoded for preview.
+                        pcms.add(AudioEngine.decodeLimited(
+                                MainActivity.this, u, capSec));
                         slotList.add(sl);
                     }
                     final AudioEngine.Pcm[] arr =
@@ -1517,33 +2795,189 @@ public class MainActivity extends Activity {
                     final int[] slotArr = new int[slotList.size()];
                     for (int i = 0; i < slotArr.length; i++)
                         slotArr[i] = slotList.get(i);
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() {
-                            dismissProgress(pd);
-                            if (isFinishing() || isDestroyed()) return;
-                            liveParams = params;
-                            liveSync = sync;
-                            liveKey = key;
-                            live = new LivePreview(arr, slotArr, params);
-                            if (sync != null) sync.run();
-                            if (fromSec >= 0) live.seekSec(fromSec);
-                            else if (params.loopStartSec >= 0)
-                                live.seekSec(params.loopStartSec);
-                            live.play();
-                            startLivePolling();
-                                        }
-                    });
+                    finishLiveLoad(gen, key, opAtStart, arr, slotArr,
+                            params, sync, fromSec);
                 } catch (final Throwable t) {
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() {
-                            dismissProgress(pd);
-                            toast(T("ចាក់មិនបានទេ៖ ") + t.getMessage());
-                        }
-                    });
+                    liveLoadFailed(gen, t);
                 }
             }
-        }).start();
+        });
     }
+
+    /** Start preview from already-decoded PCM (Auto: single decode). */
+    private void startLiveWithPcm(final int[] slots,
+            final AudioEngine.Pcm[] arr, final int[] slotArr,
+            final LiveDsp.Params params, final Runnable sync,
+            final double fromSec) {
+        final String key = liveKeyFor(slots);
+        if (live != null && key.equals(liveKey)) {
+            live.setParams(params);
+            liveParams = params;
+            liveSync = sync;
+            if (sync != null) sync.run();
+            if (fromSec >= 0) live.seekSec(fromSec);
+            live.play();
+            startLivePolling();
+            return;
+        }
+        if (key.equals(liveLoadingKey)) return;
+        if (sync != null) sync.run();
+        final int gen = ++liveGeneration;
+        liveLoadingKey = key;
+        final String opAtStart = currentOp;
+        safeHeavy(new Runnable() {
+            @Override public void run() {
+                try {
+                    finishLiveLoad(gen, key, opAtStart, arr, slotArr,
+                            params, sync, fromSec);
+                } catch (final Throwable t) {
+                    liveLoadFailed(gen, t);
+                }
+            }
+        });
+    }
+
+    /** Background part of preview load: build player, measure the
+     *  mastering plan excerpt, then hand over on the UI thread if
+     *  this load is still the current one. */
+    private void finishLiveLoad(final int gen, final String key,
+            final String opAtStart, AudioEngine.Pcm[] arr, int[] slotArr,
+            final LiveDsp.Params params, final Runnable sync,
+            final double fromSec) {
+        final LivePreview preview =
+                new LivePreview(this, arr, slotArr, params);
+        preview.setListener(new LivePreview.Listener() {
+            @Override public void onError(final String message) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (live == preview)
+                            toast(T("ចាក់មិនបានទេ៖ ") + message);
+                    }
+                });
+            }
+        });
+        if (params.masterOn) applyExcerptMasterPlan(arr[0], params);
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (gen == liveGeneration) liveLoadingKey = null;
+                if (gen != liveGeneration || isFinishing() || isDestroyed()
+                        || (opAtStart != null
+                                && !opAtStart.equals(currentOp))) {
+                    preview.stop(); // stale: never start playing
+                    return;
+                }
+                if (live != null && live != preview) live.stop();
+                releasePlayer();
+                live = preview;
+                liveParams = params;
+                liveSync = sync;
+                liveKey = key;
+                if (sync != null) sync.run();
+                if (fromSec >= 0) live.seekSec(fromSec);
+                else if (key.equals(savedLiveKey) && savedLivePosSec > 0)
+                    live.seekSec(savedLivePosSec);
+                else if (params.loopStartSec >= 0 && !params.bypass)
+                    live.seekSec(params.loopStartSec);
+                live.play();
+                startLivePolling();
+                if (params.masterOn) scheduleMasterPlan(params);
+            }
+        });
+    }
+
+    private void liveLoadFailed(final int gen, final Throwable t) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (gen != liveGeneration) return;
+                liveLoadingKey = null;
+                if (!isFinishing() && !isDestroyed())
+                    toast(T("ចាក់មិនបានទេ៖ ") + t.getMessage());
+            }
+        });
+    }
+
+    // ---- Sound Mastering measured plan (preview = export) ----
+    private String masterSig(LiveDsp.Params p) {
+        return String.format(Locale.US,
+                "%.1f/%.1f/%.2f/%.1f/%.2f/%.2f",
+                p.masterBassDb, p.masterTrebDb, p.masterWidth,
+                p.masterCeilingDb, p.masterComp, p.masterDeEss);
+    }
+
+    /** Fast plan from a middle excerpt so playback starts at the
+     *  right level immediately; the full plan refines it after. */
+    private void applyExcerptMasterPlan(AudioEngine.Pcm pcm,
+                                        LiveDsp.Params p) {
+        try {
+            AudioEngine.Pcm excerpt = pcm;
+            double dur = pcm.durationSec();
+            if (dur > 12) {
+                double start = (dur - 12) / 2;
+                excerpt = AudioEngine.trim(pcm, start, start + 12);
+            }
+            AudioEngine.MasterPlan plan = AudioEngine.masteringPlan(
+                    excerpt, p.masterBassDb, p.masterTrebDb, p.masterWidth,
+                    p.masterTargetDb, p.masterCeilingDb,
+                    p.masterComp, p.masterDeEss);
+            masterPlanGain = plan.gainDb;
+            masterPlanCorrection = plan.correctionDb;
+            masterPlanTarget = p.masterTargetDb;
+            masterPlanSig = masterSig(p) + ":excerpt";
+            p.masterGainDb = plan.gainDb;
+            p.masterCorrectionDb = plan.correctionDb;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Debounced full-file plan after settings settle. */
+    private void scheduleMasterPlan(final LiveDsp.Params p) {
+        if (live == null || liveParams != p || !p.masterOn) return;
+        final String sig = masterSig(p);
+        if (sig.equals(masterPlanSig) || sig.equals(masterPendingSig))
+            return;
+        masterPendingSig = sig;
+        final AudioEngine.Pcm pcm = live.trackPcm(0);
+        final double bass = p.masterBassDb, treb = p.masterTrebDb;
+        final double width = p.masterWidth, ceil = p.masterCeilingDb;
+        final double comp = p.masterComp, deEss = p.masterDeEss;
+        final double target = p.masterTargetDb;
+        final int gen = ++masterPlanGen;
+        if (masterPlanRunnable != null)
+            liveHandler.removeCallbacks(masterPlanRunnable);
+        masterPlanRunnable = new Runnable() {
+            @Override public void run() {
+                safeHeavy(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            final AudioEngine.MasterPlan plan =
+                                    AudioEngine.masteringPlan(pcm, bass,
+                                            treb, width, target, ceil,
+                                            comp, deEss);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (gen != masterPlanGen
+                                            || liveParams != p) return;
+                                    masterPlanGain = plan.gainDb;
+                                    masterPlanCorrection =
+                                            plan.correctionDb;
+                                    masterPlanTarget = target;
+                                    masterPlanSig = sig;
+                                    masterPendingSig = "";
+                                    p.masterGainDb = plan.gainDb
+                                            + (p.masterTargetDb - target);
+                                    p.masterCorrectionDb =
+                                            plan.correctionDb;
+                                }
+                            });
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+        };
+        liveHandler.postDelayed(masterPlanRunnable, 500);
+    }
+
 
     private ProgressDialog showProgress(String msg) {
         // User request v1.16: never show a working panel.
@@ -1568,27 +3002,65 @@ public class MainActivity extends Activity {
         return sv;
     }
 
+    /** List outputs off the UI thread; temp/partial files are
+     *  never listed. Generation token drops stale refreshes. */
     private void refreshOutputs() {
+        final int gen = outputsGeneration.incrementAndGet();
+        safeIo(new Runnable() {
+            @Override public void run() {
+                File[] all = outputsDir().listFiles();
+                final List<File> fileList = new ArrayList<File>();
+                final List<long[]> meta = new ArrayList<long[]>();
+                if (all != null) {
+                    for (File f : all) {
+                        if (f.isFile() && !FileLogic
+                                .isTempFile(f.getName())) {
+                            fileList.add(f);
+                        }
+                    }
+                }
+                Collections.sort(fileList, new Comparator<File>() {
+                    @Override public int compare(File a, File b) {
+                        return Long.compare(b.lastModified(),
+                                a.lastModified());
+                    }
+                });
+                for (File f : fileList) {
+                    meta.add(new long[]{f.length(), f.lastModified()});
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (gen != outputsGeneration.get()
+                                || isFinishing() || isDestroyed()) return;
+                        buildOutputsRows(fileList, meta);
+                    }
+                });
+            }
+        });
+    }
+
+    private void buildOutputsRows(List<File> fileList,
+            List<long[]> meta) {
         outputsList.removeAllViews();
-        outputsList.addView(sectionTitle(T("Outputs  •  ឯកសារដែលបង្កើតហើយ")));
-        File[] all = outputsDir().listFiles();
-        List<File> fileList = new ArrayList<File>();
-        if (all != null) for (File f : all) if (f.isFile()) fileList.add(f);
+        outputsList.addView(sectionTitle(Strings.isEnglish()
+                ? "Outputs" : T("Outputs  •  ឯកសារដែលបង្កើតហើយ")));
+        // Short honest label where outputs are listed.
+        outputsList.addView(mutedLabel(
+                T("ឯកសារនៅក្នុង Outputs។ លុបកម្មវិធី = លុបឯកសារ។")));
         if (fileList.isEmpty()) {
             outputsList.addView(mutedLabel(T("មិនទាន់មានឯកសារទេ។ ទៅ Create ហើយបង្កើតមួយសិន។")));
             return;
         }
         File[] filesArr = fileList.toArray(new File[0]);
-        Arrays.sort(filesArr, new Comparator<File>() {
-            @Override public int compare(File a, File b) {
-                return Long.compare(b.lastModified(), a.lastModified());
-            }
-        });
-        SimpleDateFormat fmt = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US);
-        for (final File f : filesArr) {
+        SimpleDateFormat fmt = new SimpleDateFormat("dd/MM/yyyy HH:mm",
+                Strings.locale(Strings.lang));
+        for (int fi = 0; fi < filesArr.length; fi++) {
+            final File f = filesArr[fi];
+            final long[] m = meta.get(fi);
+            // Vertical row: file info full width, buttons below
+            // at equal width so long languages never squeeze.
             LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setOrientation(LinearLayout.VERTICAL);
             row.setPadding(dp(12), dp(10), dp(12), dp(10));
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(PANEL);
@@ -1599,48 +3071,183 @@ public class MainActivity extends Activity {
             lp.setMargins(0, dp(4), 0, dp(4));
             row.setLayoutParams(lp);
             TextView info = new TextView(this);
-            info.setText(f.getName() + "\n" + (f.length() / 1024) + " KB • "
-                    + fmt.format(new Date(f.lastModified())));
+            info.setText(f.getName() + "\n" + (m[0] / 1024) + " KB • "
+                    + fmt.format(new Date(m[1])));
             info.setTextColor(Color.WHITE);
             info.setTextSize(13);
-            row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            row.addView(smallBtn(T("ចាក់"), T("ចាក់ ") + f.getName(), new View.OnClickListener() {
+            row.addView(info);
+            LinearLayout btns = new LinearLayout(this);
+            btns.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            btns.addView(smallBtn(T("ចាក់"), T("ចាក់ ") + f.getName(), new View.OnClickListener() {
                 @Override public void onClick(View v) { playFile(f); }
-            }));
-            row.addView(smallBtn(T("ចែករំលែក"), T("ចែករំលែក ") + f.getName(), new View.OnClickListener() {
+            }), blp);
+            btns.addView(smallBtn(T("ចែករំលែក"), T("ចែករំលែក ") + f.getName(), new View.OnClickListener() {
                 @Override public void onClick(View v) { shareFile(f); }
-            }));
-            row.addView(smallBtn(T("លុប"), T("លុប ") + f.getName(), new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    if (f.delete()) { toast(T("លុបហើយ")); refreshOutputs(); }
-                    else toast(T("លុបមិនបានទេ"));
-                }
-            }));
+            }), new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            btns.addView(smallBtn(T("រក្សាទុកទៅ..."), T("រក្សាទុកទៅ..."),
+                    new View.OnClickListener() {
+                @Override public void onClick(View v) { saveAsFile(f); }
+            }), new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            btns.addView(smallBtn(T("លុប"), T("លុប ") + f.getName(), new View.OnClickListener() {
+                @Override public void onClick(View v) { confirmDeleteOutput(f); }
+            }), new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(btns);
             outputsList.addView(row);
         }
+    }
+
+    /** Delete an output only after confirmation; the
+     *  Music/Movies MediaStore copy is deleted too (no ghost). */
+    private void confirmDeleteOutput(final File f) {
+        new AlertDialog.Builder(this)
+                .setTitle(T("លុប"))
+                .setMessage(f.getName() + "\n"
+                        + T("លុបឯកសារនេះមែនទេ? ច្បាប់ចម្លងក្នុង Music/Movies ក៏ត្រូវលុបដែរ។"))
+                .setPositiveButton(T("លុប"),
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d, int w) {
+                        if (recording && recFile != null
+                                && f.getName().equals(
+                                        FileLogic.recordingFinalName(
+                                                recFile.getName()))) {
+                            toast(T("កំពុងថតហើយ"));
+                            return;
+                        }
+                        // Both copies deleted off the UI thread.
+                        safeIo(new Runnable() {
+                            @Override public void run() {
+                                boolean copyGone =
+                                        deleteMediaStoreCopy(f);
+                                boolean fileGone = !f.exists()
+                                        || f.delete();
+                                final boolean cg = copyGone;
+                                final boolean fg = fileGone;
+                                runOnUiThread(new Runnable() {
+                                    @Override public void run() {
+                                        if (fg && cg) toast(T("លុបហើយ"));
+                                        else if (fg) {
+                                            toast(T("លុបហើយ តែច្បាប់ចម្លងក្នុង Music/Movies លុបមិនបានទេ"));
+                                        } else toast(T("លុបមិនបានទេ"));
+                                        refreshOutputs();
+                                    }
+                                });
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton(T("បោះបង់"), null)
+                .show();
+    }
+
+    /**
+     * Delete our MediaStore copy of f (Music/AudioEditor or
+     * Movies/AudioEditor). Uses the Uri stored at copy time,
+     * else queries by display name inside our folder only.
+     * True when no copy remains (or none existed).
+     */
+    private boolean deleteMediaStoreCopy(File f) {
+        boolean ok = true;
+        String stored = prefs().getString("ms_uri_" + f.getName(), null);
+        if (stored != null) {
+            try {
+                getContentResolver().delete(Uri.parse(stored), null, null);
+            } catch (Exception e) {
+                ok = false;
+            }
+            prefs().edit().remove("ms_uri_" + f.getName()).apply();
+            if (ok) return true;
+        }
+        Uri[] collections = Build.VERSION.SDK_INT >= 29
+                ? new Uri[]{
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI}
+                : new Uri[]{
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI};
+        for (Uri collection : collections) {
+            Cursor c = null;
+            try {
+                String[] proj = new String[]{MediaStore.MediaColumns._ID};
+                String sel;
+                String[] args;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    sel = MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
+                            + MediaStore.MediaColumns.RELATIVE_PATH
+                            + " LIKE ?";
+                    args = new String[]{f.getName(), "%AudioEditor%"};
+                } else {
+                    sel = MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
+                            + MediaStore.MediaColumns.DATA + " LIKE ?";
+                    args = new String[]{f.getName(), "%AudioEditor%"};
+                }
+                c = getContentResolver().query(collection, proj, sel, args, null);
+                if (c != null) {
+                    while (c.moveToNext()) {
+                        Uri uri = Uri.withAppendedPath(collection,
+                                String.valueOf(c.getLong(0)));
+                        try {
+                            getContentResolver().delete(uri, null, null);
+                        } catch (Exception e) {
+                            ok = false;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                ok = false;
+            } finally {
+                if (c != null) c.close();
+            }
+        }
+        return ok;
     }
 
     private void playFile(File f) {
         Intent i = new Intent(Intent.ACTION_VIEW);
         String type = mimeFor(f);
-        i.setDataAndType(SimpleFileProvider.uriFor(f), type);
+        Uri uri = SimpleFileProvider.uriFor(f);
+        i.setDataAndType(uri, type);
+        i.setClipData(ClipData.newUri(getContentResolver(),
+                f.getName(), uri));
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try { startActivity(i); } catch (Exception e) { toast(T("គ្មានកម្មវិធីចាក់ឯកសារនេះទេ")); }
     }
 
     private String mimeFor(File f) {
-        String n = f.getName().toLowerCase();
-        if (n.endsWith(".mp4")) return "video/mp4";
-        if (n.endsWith(".wav")) return "audio/wav";
-        if (n.endsWith(".txt")) return "text/plain";
-        if (n.endsWith(".mp3")) return "audio/mpeg";
-        return "audio/mp4";
+        return FileLogic.mimeForName(f.getName());
+    }
+
+    /** SAF save-as: copy survives uninstall, user picks place. */
+    private void saveAsFile(File f) {
+        pendingSaveAs = f;
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(mimeFor(f));
+        i.putExtra(Intent.EXTRA_TITLE, f.getName());
+        i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(i, REQ_SAVE_AS);
+        } catch (Exception e) {
+            pendingSaveAs = null;
+            toast(T("រក្សាទុកទៅឯកសារមិនបានទេ"));
+        }
     }
 
     private void shareFile(File f) {
+        Uri uri = SimpleFileProvider.uriFor(f);
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType(mimeFor(f));
-        i.putExtra(Intent.EXTRA_STREAM, SimpleFileProvider.uriFor(f));
+        i.putExtra(Intent.EXTRA_STREAM, uri);
+        // ClipData carries the grant to the chooser target.
+        i.setClipData(ClipData.newUri(getContentResolver(),
+                f.getName(), uri));
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try { startActivity(Intent.createChooser(i, T("ចែករំលែក"))); }
         catch (Exception e) { toast(T("ចែករំលែកមិនបានទេ")); }
@@ -1652,6 +3259,7 @@ public class MainActivity extends Activity {
     // Account kept locally (salted SHA-256 hash) and visible in Settings.
     // ------------------------------------------------------------------
     private void showAuthScreen(final boolean loginMode) {
+        leaveMicTools(null);
         stopPlayer();
         setShellVisible(false);
         currentOp = loginMode ? "auth_login" : "auth_create";
@@ -1687,8 +3295,6 @@ public class MainActivity extends Activity {
         col.addView(logoRow);
 
         LinearLayout form = card(loginMode ? T("ចូលគណនី") : T("បង្កើតគណនី"));
-        TextView gateNote = mutedLabel(T("បង្កើតគណនីសិន ទើបចូលកម្មវិធីបាន"));
-        form.addView(gateNote);
         final EditText nameField;
         if (!loginMode) {
             form.addView(label(T("ឈ្មោះ")));
@@ -1707,12 +3313,21 @@ public class MainActivity extends Activity {
         final EditText pass = passwordField(T("បញ្ចូលពាក្យសម្ងាត់"));
         form.addView(passwordRow(pass));
         final EditText confirm;
+        final EditText recQ;
+        final EditText recA;
         if (!loginMode) {
             form.addView(label(T("បញ្ជាក់ពាក្យសម្ងាត់ម្តងទៀត")));
             confirm = passwordField(T("បញ្ជាក់ពាក្យសម្ងាត់ម្តងទៀត"));
             form.addView(passwordRow(confirm));
+            form.addView(label(T("សំណួរស្តារគណនី (មិនចាំបាច់)")));
+            recQ = textField(T("សំណួរស្តារ"));
+            form.addView(recQ);
+            recA = passwordField(T("ចម្លើយស្តារគណនី"));
+            form.addView(passwordRow(recA));
         } else {
             confirm = null;
+            recQ = null;
+            recA = null;
         }
         form.addView(saveButton(loginMode ? T("ចូលគណនី (Log in)") : T("បង្កើតគណនី"),
                 new View.OnClickListener() {
@@ -1721,15 +3336,20 @@ public class MainActivity extends Activity {
                 String em = email.getText().toString().trim();
                 String pw = pass.getText().toString();
                 if (loginMode) {
+                    if (loginLocked()) return;
                     boolean ok = hasAccount() && accountIntegrityOk()
                             && em.equalsIgnoreCase(pf.getString("acct_email", ""))
                             && Account.verify(pw, pf.getString("acct_salt", ""),
                                     pf.getString("acct_hash", ""));
                     if (!ok) {
+                        loginFailed();
                         toast(T("អ៊ីមែល ឬពាក្យសម្ងាត់មិនត្រឹមត្រូវទេ។")); return;
                     }
+                    loginSucceeded();
+                    migratePasswordHash(pw);
                     pf.edit().putBoolean("acct_logged_in", true).apply();
                     toast(T("បានចូលគណនីហើយ"));
+                    updateProBadge();
                     goHome();
                     return;
                 }
@@ -1744,22 +3364,35 @@ public class MainActivity extends Activity {
                     toast(T("អ៊ីមែលមិនត្រឹមត្រូវទេ សូមពិនិត្យម្តងទៀត។")); return;
                 }
                 if (!Account.isValidPassword(pw)) {
-                    toast(T("ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៦ តួអក្សរ។")); return;
+                    toast(T("ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៨ តួអក្សរ។")); return;
                 }
                 if (!pw.equals(confirm.getText().toString())) {
                     toast(T("ពាក្យសម្ងាត់ទាំងពីរមិនដូចគ្នាទេ។")); return;
                 }
+                String q = recQ.getText().toString().trim();
+                String a = normAnswer(recA.getText().toString());
+                if (q.isEmpty() != a.isEmpty()) {
+                    toast(T("សូមបំពេញសំណួរ និងចម្លើយទាំងពីរ ឬទុកទទេទាំងពីរ"));
+                    return;
+                }
                 String salt = Account.newSalt();
                 String hash = Account.hashPassword(pw, salt);
+                String qSalt = q.isEmpty() ? "" : Account.newSalt();
+                String qHash = q.isEmpty() ? ""
+                        : Account.hashPassword(a, qSalt);
                 stampAccount(pf.edit()
                         .putString("acct_name", name)
                         .putString("acct_email", em)
                         .putString("acct_salt", salt)
                         .putString("acct_hash", hash)
+                        .putString("acct_q", q)
+                        .putString("acct_q_salt", qSalt)
+                        .putString("acct_q_hash", qHash)
                         .putLong("acct_created_ms", System.currentTimeMillis())
                         .putBoolean("acct_logged_in", true),
-                        name, em, salt, hash)
+                        name, em, salt, hash, q, qSalt, qHash)
                         .apply();
+                loginSucceeded();
                 toast(T("បានបង្កើតគណនីហើយ សូមស្វាគមន៍!"));
                 goHome();
             }
@@ -1783,16 +3416,148 @@ public class MainActivity extends Activity {
                         showLanguageScreen();
                     }
                 }));
-        form.addView(mutedLabel(T("គណនីរក្សាទុកក្នុងទូរស័ព្ទនេះ ហើយបង្ហាញក្នុងការកំណត់។")));
-        form.addView(mutedLabel(T("គណនីនេះរក្សាទុកតែក្នុងទូរស័ព្ទនេះប៉ុណ្ណោះ មិនទាន់មាន server ទេ។ ពាក្យសម្ងាត់រក្សាទុកជាលេខកូដ hash មិនមែនអក្សរពិតទេ។")));
+        if (loginMode && hasAccount()) {
+            form.addView(actionButton(T("ភ្លេចពាក្យសម្ងាត់?"),
+                    T("ភ្លេចពាក្យសម្ងាត់?"), new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showForgotPassword();
+                }
+            }));
+        }
+        form.addView(mutedLabel(T("គណនីនៅលើទូរស័ព្ទនេះប៉ុណ្ណោះ")));
         col.addView(form);
         toolView = sv;
         content.addView(toolView);
+        // Typed name/email/question survive rotation; passwords
+        // are never snapshotted.
+        restoreToolState(currentOp);
+    }
+
+    /**
+     * Forgot password (local account, no server): answer the
+     * recovery question if one was set, else reset the local
+     * account with a clear warning. Existing users without a
+     * question always have the reset path. Files stay; a PRO
+     * subscription in Google Play keeps billing.
+     */
+    private void showForgotPassword() {
+        final SharedPreferences pf = prefs();
+        final String question = pf.getString("acct_q", "");
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(10), dp(20), dp(6));
+        final EditText answer;
+        final EditText newPass;
+        final EditText confirm;
+        if (!question.trim().isEmpty()) {
+            col.addView(mutedLabel(T("ឆ្លើយសំណួរស្តារ ដើម្បីដាក់ពាក្យសម្ងាត់ថ្មី")));
+            col.addView(label(question));
+            answer = passwordField(T("ចម្លើយស្តារគណនី"));
+            col.addView(passwordRow(answer));
+            col.addView(label(T("ពាក្យសម្ងាត់ថ្មី")));
+            newPass = passwordField(T("ពាក្យសម្ងាត់ថ្មី"));
+            col.addView(passwordRow(newPass));
+            confirm = passwordField(T("បញ្ជាក់ពាក្យសម្ងាត់ម្តងទៀត"));
+            col.addView(passwordRow(confirm));
+        } else {
+            col.addView(mutedLabel(
+                    T("គណនីនេះគ្មានសំណួរស្តារទេ។ កំណត់គណនីឡើងវិញដើម្បីចាប់ផ្តើមថ្មី។")));
+            answer = null;
+            newPass = null;
+            confirm = null;
+        }
+        col.addView(mutedLabel(T("គណនីក្នុងទូរស័ព្ទនឹងត្រូវលុប។ ឯកសារនៅដដែល។ ការជាវ PRO ក្នុង Google Play នៅតែគិតលុយដដែល។")));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(col);
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(T("ភ្លេចពាក្យសម្ងាត់?"))
+                .setView(sv)
+                .setNegativeButton(T("បោះបង់"), null);
+        if (answer != null) {
+            b.setPositiveButton(T("ប្តូរពាក្យសម្ងាត់"), null);
+            b.setNeutralButton(T("កំណត់គណនីឡើងវិញ"), null);
+        } else {
+            b.setPositiveButton(T("កំណត់គណនីឡើងវិញ"), null);
+        }
+        final AlertDialog dialog = b.create();
+        dialog.show();
+        // Keep the dialog open on a wrong answer / bad password.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (answer == null) {
+                    dialog.dismiss();
+                    resetLocalAccount();
+                    return;
+                }
+                if (loginLocked()) return;
+                String a = normAnswer(answer.getText().toString());
+                boolean ok = accountIntegrityOk() && Account.verify(a,
+                        pf.getString("acct_q_salt", ""),
+                        pf.getString("acct_q_hash", ""));
+                if (!ok) {
+                    loginFailed();
+                    toast(T("ចម្លើយមិនត្រឹមត្រូវទេ"));
+                    return;
+                }
+                String pw = newPass.getText().toString();
+                if (!Account.isValidPassword(pw)) {
+                    toast(T("ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៨ តួអក្សរ។"));
+                    return;
+                }
+                if (!pw.equals(confirm.getText().toString())) {
+                    toast(T("ពាក្យសម្ងាត់ទាំងពីរមិនដូចគ្នាទេ។"));
+                    return;
+                }
+                String salt = Account.newSalt();
+                String hash = Account.hashPassword(pw, salt);
+                stampAccount(pf.edit()
+                                .putString("acct_salt", salt)
+                                .putString("acct_hash", hash)
+                                .putBoolean("acct_logged_in", true),
+                        pf.getString("acct_name", ""),
+                        pf.getString("acct_email", ""), salt, hash)
+                        .apply();
+                loginSucceeded();
+                dialog.dismiss();
+                toast(T("បានប្តូរពាក្យសម្ងាត់ហើយ"));
+                updateProBadge();
+                goHome();
+            }
+        });
+        if (answer != null) {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+                    .setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    dialog.dismiss();
+                    resetLocalAccount();
+                }
+            });
+        }
+    }
+
+    /** Delete the local account record + local PRO; files stay. */
+    private void resetLocalAccount() {
+        prefs().edit()
+                .remove("acct_name").remove("acct_email")
+                .remove("acct_salt").remove("acct_hash")
+                .remove("acct_hmac").remove("acct_q")
+                .remove("acct_q_salt").remove("acct_q_hash")
+                .remove("pro_until_ms").remove("pro_hmac")
+                .remove("pro_test_tag").remove("pro_sub_tag")
+                .remove("acct_created_ms")
+                .putBoolean("acct_logged_in", false)
+                .apply();
+        loginSucceeded();
+        watchAdsWatched = 0;
+        updateProBadge();
+        toast(T("បានលុបគណនីហើយ"));
+        showAuthScreen(false);
     }
 
     // ------------------------------------------------------------------
     // Settings screen (top-left hamburger): name, account, email,
-    // password, watch ads. Account is local-only (salted SHA-256 hash).
+    // password, watch ads. Account is local-only (PBKDF2 hash).
     // ------------------------------------------------------------------
     private EditText passwordField(String hint) {
         EditText e = textField(hint);
@@ -1808,13 +3573,17 @@ public class MainActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.addView(field, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        final Button eye = smallBtn("Show", T("បង្ហាញពាក្យសម្ងាត់"), null);
+        final Button eye = smallBtn(T("បង្ហាញ"), T("បង្ហាញពាក្យសម្ងាត់"), null);
+        eye.setContentDescription(T("បង្ហាញពាក្យសម្ងាត់"));
         eye.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 boolean hidden = (field.getInputType()
-                        & InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0;
+                        & InputType.TYPE_MASK_VARIATION)
+                        == InputType.TYPE_TEXT_VARIATION_PASSWORD;
                 busy(hidden ? T("បង្ហាញពាក្យសម្ងាត់") : T("លាក់ពាក្យសម្ងាត់"));
-                eye.setText(hidden ? "Hide" : "Show");
+                eye.setText(hidden ? T("លាក់") : T("បង្ហាញ"));
+                eye.setContentDescription(hidden
+                        ? T("លាក់ពាក្យសម្ងាត់") : T("បង្ហាញពាក្យសម្ងាត់"));
                 field.setInputType(InputType.TYPE_CLASS_TEXT | (hidden
                         ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                         : InputType.TYPE_TEXT_VARIATION_PASSWORD));
@@ -1826,7 +3595,16 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout screenShell(String titleText) {
-        stopPlayer();
+        return screenShell(titleText, null);
+    }
+
+    /** Screen shell; backAction null = back goes home. */
+    private LinearLayout screenShell(String titleText,
+                                     final Runnable backAction) {
+        leaveMicTools(null);
+        captureToolState();
+        pausePlayer();
+        busyViews.clear();
         if (toolView != null) { content.removeView(toolView); toolView = null; }
         createView.setVisibility(View.GONE);
         outputsView.setVisibility(View.GONE);
@@ -1841,10 +3619,15 @@ public class MainActivity extends Activity {
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(smallBtn(T("‹ ត្រឡប់"), T("ត្រឡប់ទៅទំព័រដើម"),
+        Button backBtn = smallBtn(T("‹ ត្រឡប់"), T("ត្រឡប់ទៅទំព័រដើម"),
                 new View.OnClickListener() {
-                    @Override public void onClick(View v) { goHome(); }
-                }));
+                    @Override public void onClick(View v) {
+                        if (backAction != null) backAction.run();
+                        else goHome();
+                    }
+                });
+        backBtn.setContentDescription(T("ត្រឡប់ទៅទំព័រដើម"));
+        head.addView(backBtn);
         TextView t = new TextView(this);
         t.setText(titleText);
         t.setTextColor(Color.WHITE);
@@ -1896,14 +3679,10 @@ public class MainActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         profile.addView(prow);
         if (hasAccount()) {
-            profile.addView(mutedLabel(String.format(Locale.US,
-                    T("អ៊ីមែល៖ %s"), savedEmail)));
-            profile.addView(mutedLabel(loggedIn
-                    ? T("ស្ថានភាពគណនី៖ បានចូលគណនី")
-                    : T("មិនទាន់ចូលគណនីទេ")));
             long createdMs = pf.getLong("acct_created_ms", 0L);
             if (createdMs > 0) {
-                String since = new SimpleDateFormat("dd/MM/yyyy", Locale.US)
+                String since = new SimpleDateFormat("dd/MM/yyyy",
+                        Strings.locale(Strings.lang))
                         .format(new Date(createdMs));
                 profile.addView(mutedLabel(String.format(Locale.US,
                         T("សមាជិកតាំងពី៖ %s"), since)));
@@ -1929,7 +3708,7 @@ public class MainActivity extends Activity {
         col.addView(profile);
 
         // --- Account: email + password (local only, hashed) ---
-        LinearLayout acct = card(T("គណនីរបស់ខ្ញុំ"));
+        LinearLayout acct = card(T("ពាក្យសម្ងាត់ (Password)"));
         if (!hasAccount) {
             acct.addView(label(T("អ៊ីមែល (Email)")));
             final EditText email = textField(T("បញ្ចូលអ៊ីមែល"));
@@ -1942,6 +3721,11 @@ public class MainActivity extends Activity {
             acct.addView(label(T("បញ្ជាក់ពាក្យសម្ងាត់ម្តងទៀត")));
             final EditText confirm = passwordField(T("បញ្ជាក់ពាក្យសម្ងាត់ម្តងទៀត"));
             acct.addView(passwordRow(confirm));
+            acct.addView(label(T("សំណួរស្តារគណនី (មិនចាំបាច់)")));
+            final EditText recQ = textField(T("សំណួរស្តារ"));
+            acct.addView(recQ);
+            final EditText recA = passwordField(T("ចម្លើយស្តារគណនី"));
+            acct.addView(passwordRow(recA));
             acct.addView(saveButton(T("រក្សាទុកគណនី"), new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     busy(T("រក្សាទុកគណនី"));
@@ -1951,22 +3735,35 @@ public class MainActivity extends Activity {
                         toast(T("អ៊ីមែលមិនត្រឹមត្រូវទេ សូមពិនិត្យម្តងទៀត។")); return;
                     }
                     if (!Account.isValidPassword(pw)) {
-                        toast(T("ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៦ តួអក្សរ។")); return;
+                        toast(T("ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៨ តួអក្សរ។")); return;
                     }
                     if (!pw.equals(confirm.getText().toString())) {
                         toast(T("ពាក្យសម្ងាត់ទាំងពីរមិនដូចគ្នាទេ។")); return;
                     }
+                    String q = recQ.getText().toString().trim();
+                    String a = normAnswer(recA.getText().toString());
+                    if (q.isEmpty() != a.isEmpty()) {
+                        toast(T("សូមបំពេញសំណួរ និងចម្លើយទាំងពីរ ឬទុកទទេទាំងពីរ"));
+                        return;
+                    }
                     String salt = Account.newSalt();
                     String hash = Account.hashPassword(pw, salt);
+                    String qSalt = q.isEmpty() ? "" : Account.newSalt();
+                    String qHash = q.isEmpty() ? ""
+                            : Account.hashPassword(a, qSalt);
                     String nm = pf.getString("acct_name", "");
                     stampAccount(pf.edit()
                             .putString("acct_email", em)
                             .putString("acct_salt", salt)
                             .putString("acct_hash", hash)
+                            .putString("acct_q", q)
+                            .putString("acct_q_salt", qSalt)
+                            .putString("acct_q_hash", qHash)
                             .putLong("acct_created_ms", System.currentTimeMillis())
                             .putBoolean("acct_logged_in", true),
-                            nm, em, salt, hash)
+                            nm, em, salt, hash, q, qSalt, qHash)
                             .apply();
+                    loginSucceeded();
                     toast(T("បានរក្សាទុកគណនីហើយ"));
                     showSettingsScreen();
                 }
@@ -1984,6 +3781,7 @@ public class MainActivity extends Activity {
             acct.addView(saveButton(T("ចូលគណនី (Log in)"), new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     busy(T("ចូលគណនី (Log in)"));
+                    if (loginLocked()) return;
                     String em = email.getText().toString().trim();
                     String pw = pass.getText().toString();
                     boolean ok = accountIntegrityOk()
@@ -1991,16 +3789,24 @@ public class MainActivity extends Activity {
                             && Account.verify(pw, pf.getString("acct_salt", ""),
                                     pf.getString("acct_hash", ""));
                     if (!ok) {
+                        loginFailed();
                         toast(T("អ៊ីមែល ឬពាក្យសម្ងាត់មិនត្រឹមត្រូវទេ។")); return;
                     }
+                    loginSucceeded();
+                    migratePasswordHash(pw);
                     pf.edit().putBoolean("acct_logged_in", true).apply();
                     toast(T("បានចូលគណនីហើយ"));
+                    updateProBadge();
                     showSettingsScreen();
                 }
             }));
+            acct.addView(actionButton(T("ភ្លេចពាក្យសម្ងាត់?"),
+                    T("ភ្លេចពាក្យសម្ងាត់?"), new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showForgotPassword();
+                }
+            }));
         } else {
-            acct.addView(mutedLabel(String.format(Locale.US,
-                    T("ចូលគណនីជា៖ %s"), savedEmail)));
             acct.addView(label(T("ប្តូរពាក្យសម្ងាត់")));
             final EditText oldPass = passwordField(T("ពាក្យសម្ងាត់ចាស់"));
             acct.addView(passwordRow(oldPass));
@@ -2018,7 +3824,7 @@ public class MainActivity extends Activity {
                             }
                             String pw = newPass.getText().toString();
                             if (!Account.isValidPassword(pw)) {
-                                toast(T("ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៦ តួអក្សរ។")); return;
+                                toast(T("ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៨ តួអក្សរ។")); return;
                             }
                             if (!pw.equals(confirm.getText().toString())) {
                                 toast(T("ពាក្យសម្ងាត់ទាំងពីរមិនដូចគ្នាទេ។")); return;
@@ -2035,11 +3841,52 @@ public class MainActivity extends Activity {
                             showSettingsScreen();
                         }
                     }));
+            acct.addView(label(T("សំណួរស្តារគណនី (មិនចាំបាច់)")));
+            final EditText recQ = textField(T("សំណួរស្តារ"));
+            recQ.setText(pf.getString("acct_q", ""));
+            acct.addView(recQ);
+            final EditText recA = passwordField(T("ចម្លើយស្តារគណនី"));
+            acct.addView(passwordRow(recA));
+            acct.addView(actionButton(T("រក្សាទុកសំណួរស្តារ"),
+                    T("រក្សាទុកសំណួរស្តារ"), new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            if (!Account.verify(oldPass.getText().toString(),
+                                    pf.getString("acct_salt", ""),
+                                    pf.getString("acct_hash", ""))) {
+                                toast(T("ពាក្យសម្ងាត់ចាស់មិនត្រឹមត្រូវទេ។"));
+                                return;
+                            }
+                            String q = recQ.getText().toString().trim();
+                            String a = normAnswer(
+                                    recA.getText().toString());
+                            if (q.isEmpty() != a.isEmpty()) {
+                                toast(T("សូមបំពេញសំណួរ និងចម្លើយទាំងពីរ ឬទុកទទេទាំងពីរ"));
+                                return;
+                            }
+                            String qSalt = q.isEmpty() ? ""
+                                    : Account.newSalt();
+                            String qHash = q.isEmpty() ? ""
+                                    : Account.hashPassword(a, qSalt);
+                            stampAccount(pf.edit()
+                                            .putString("acct_q", q)
+                                            .putString("acct_q_salt", qSalt)
+                                            .putString("acct_q_hash", qHash),
+                                    pf.getString("acct_name", ""),
+                                    pf.getString("acct_email", ""),
+                                    pf.getString("acct_salt", ""),
+                                    pf.getString("acct_hash", ""),
+                                    q, qSalt, qHash)
+                                    .apply();
+                            toast(T("បានរក្សាទុកសំណួរស្តារហើយ"));
+                            showSettingsScreen();
+                        }
+                    }));
             acct.addView(actionButton(T("ចេញពីគណនី (Log out)"),
                     T("ចេញពីគណនី (Log out)"), new View.OnClickListener() {
                         @Override public void onClick(View v) {
                             pf.edit().putBoolean("acct_logged_in", false).apply();
                             toast(T("បានចេញពីគណនីហើយ"));
+                            updateProBadge();
                             showAuthScreen(true);
                         }
                     }));
@@ -2048,43 +3895,51 @@ public class MainActivity extends Activity {
             acct.addView(actionButton(T("លុបគណនី"), T("លុបគណនី"),
                     new View.OnClickListener() {
                         @Override public void onClick(View v) {
-                            new AlertDialog.Builder(MainActivity.this)
+                            LinearLayout box = new LinearLayout(
+                                    MainActivity.this);
+                            box.setOrientation(LinearLayout.VERTICAL);
+                            box.setPadding(dp(20), dp(10), dp(20), dp(6));
+                            box.addView(mutedLabel(T("បញ្ចូលពាក្យសម្ងាត់ដើម្បីលុប។ ឯកសារនៅដដែល។ ការជាវ PRO ក្នុង Google Play នៅតែគិតលុយ — បោះបង់ក្នុង Play។")));
+                            final EditText delPass =
+                                    passwordField(T("ពាក្យសម្ងាត់បច្ចុប្បន្ន"));
+                            box.addView(passwordRow(delPass));
+                            final AlertDialog dialog =
+                                    new AlertDialog.Builder(MainActivity.this)
                                     .setTitle(T("លុបគណនី"))
-                                    .setMessage(T("លុបគណនីនេះមែនទេ? គណនីនឹងត្រូវលុបពីទូរស័ព្ទនេះ ហើយត្រូវបង្កើតគណនីថ្មីមុនចូលកម្មវិធី។"))
-                                    .setPositiveButton(T("លុបគណនី"),
-                                            new android.content.DialogInterface.OnClickListener() {
-                                                @Override public void onClick(
-                                                        android.content.DialogInterface d, int w) {
-                                                    busy(T("លុបគណនី"));
-                                                    pf.edit()
-                                                            .remove("acct_name")
-                                                            .remove("acct_email")
-                                                            .remove("acct_salt")
-                                                            .remove("acct_hash")
-                                                            .remove("acct_hmac")
-                                                            .remove("pro_until_ms")
-                                                            .remove("pro_hmac")
-                                                            .remove("pro_test_tag")
-                                                            .remove("pro_sub_tag")
-                                                            .remove("acct_created_ms")
-                                                            .putBoolean("acct_logged_in", false)
-                                                            .apply();
-                                                    toast(T("បានលុបគណនីហើយ"));
-                                                    showAuthScreen(false);
-                                                }
-                                            })
+                                    .setView(box)
+                                    .setPositiveButton(T("លុបគណនី"), null)
                                     .setNegativeButton(T("បោះបង់"), null)
-                                    .show();
+                                    .create();
+                            dialog.show();
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                                    .setOnClickListener(
+                                            new View.OnClickListener() {
+                                @Override public void onClick(View vv) {
+                                    if (loginLocked()) return;
+                                    boolean ok = accountIntegrityOk()
+                                            && Account.verify(
+                                            delPass.getText().toString(),
+                                            pf.getString("acct_salt", ""),
+                                            pf.getString("acct_hash", ""));
+                                    if (!ok) {
+                                        loginFailed();
+                                        toast(T("ពាក្យសម្ងាត់ចាស់មិនត្រឹមត្រូវទេ។"));
+                                        return;
+                                    }
+                                    dialog.dismiss();
+                                    resetLocalAccount();
+                                }
+                            });
                         }
                     }));
         }
-        acct.addView(mutedLabel(T("គណនីនេះរក្សាទុកតែក្នុងទូរស័ព្ទនេះប៉ុណ្ណោះ មិនទាន់មាន server ទេ។ ពាក្យសម្ងាត់រក្សាទុកជាលេខកូដ hash មិនមែនអក្សរពិតទេ។")));
+        acct.addView(mutedLabel(T("គណនីនៅលើទូរស័ព្ទនេះប៉ុណ្ណោះ")));
         col.addView(acct);
 
         // --- Watch Ads: 3 rewarded ads -> PRO 24h ---
         long proUntil = validProUntil();
         boolean proActive = isPro();
-        LinearLayout ads = gradientCard(
+        LinearLayout adsCard = gradientCard(
                 new int[]{0xFF123A5E, 0xFF0E5E63, 0xFF123A5E}, 0xFF35C4FF);
         LinearLayout adsHead = hRow();
         adsHead.addView(iconBubble("AD", 0xFF35C4FF, 0xFF06222E));
@@ -2094,27 +3949,28 @@ public class MainActivity extends Activity {
         adsTitle.setTextSize(18);
         adsTitle.setTypeface(Typeface.DEFAULT_BOLD);
         adsTitles.addView(adsTitle);
-        adsTitles.addView(mutedLabel(T("មើល Ads ៣ ដង ដើម្បីបើក PRO ឥតគិតថ្លៃ ២៤ ម៉ោង")));
+        adsTitles.addView(mutedLabel(T("មើល Ads ៣ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
         adsHead.addView(adsTitles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        ads.addView(adsHead);
+        adsCard.addView(adsHead);
         LinearLayout adsBadges = hRow();
-        adsBadges.addView(pillBadge(T("រង្វាន់៖ PRO ២៤ ម៉ោង"), GOLD, 0xFF3A2A00));
+        adsBadges.addView(pillBadge(T("រង្វាន់៖ PRO គ្មាន Ads ២៤ ម៉ោង"), GOLD, 0xFF3A2A00));
         if (proUntil > System.currentTimeMillis()) {
-            String when = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US)
+            String when = new SimpleDateFormat("dd/MM/yyyy HH:mm",
+                    Strings.locale(Strings.lang))
                     .format(new Date(proUntil));
             adsBadges.addView(pillBadge(String.format(Locale.US,
                     T("PRO បើកដល់៖ %s"), when), 0xFF2EE6A8, 0xFF06281C));
         }
-        ads.addView(adsBadges);
-        ads.addView(saveButton(T("មើល Ads ឥឡូវ"), new View.OnClickListener() {
+        adsCard.addView(adsBadges);
+        adsCard.addView(saveButton(T("មើល Ads ឥឡូវ"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(T("មើល Ads (Watch Ads)"));
                 showWatchAdsScreen();
             }
         }));
-        ads.addView(mutedLabel(T("Ads ពិតពី Google AdMob — PRO គ្មាន Ads ទេ។")));
-        col.addView(ads);
+        adsCard.addView(mutedLabel(adsNoteText()));
+        col.addView(adsCard);
 
         // --- Plan: Free plan card + Upgrade below it ---
         LinearLayout plan = gradientCard(proActive
@@ -2126,7 +3982,7 @@ public class MainActivity extends Activity {
                 proActive ? GOLD : 0xFF2EE6A8, 0xFF06222E));
         LinearLayout planTitles = new LinearLayout(this);
         planTitles.setOrientation(LinearLayout.VERTICAL);
-        TextView planSmall = mutedLabel(T("គំរោងរបស់ខ្ញុំ") + "  •  " + T("គំរោងបច្ចុប្បន្ន"));
+        TextView planSmall = mutedLabel(T("គំរោងបច្ចុប្បន្ន"));
         planTitles.addView(planSmall);
         TextView planName = label(proActive
                 ? T("គំរោង PRO") : T("គំរោងឥតគិតថ្លៃ (Free plan)"));
@@ -2137,17 +3993,13 @@ public class MainActivity extends Activity {
         planHead.addView(planTitles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         plan.addView(planHead);
-        LinearLayout planBadges = hRow();
-        planBadges.addView(pillBadge(proActive ? "PRO" : T("ឥតគិតថ្លៃ"),
-                proActive ? GOLD : 0xFF2EE6A8, 0xFF06222E));
-        planBadges.addView(pillBadge(T("កំពុងប្រើគំរោងនេះ"), 0xFF35C4FF, 0xFF06222E));
-        plan.addView(planBadges);
         plan.addView(dividerLine());
         if (proActive) {
             plan.addView(mutedLabel(T("មុខងារកែសម្លេងទាំងអស់ ប្រើបានឥតគិតថ្លៃ")));
             plan.addView(mutedLabel(T("គ្មាន Ads ទេ")));
             if (proUntil > System.currentTimeMillis()) {
-                String when = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US)
+                String when = new SimpleDateFormat("dd/MM/yyyy HH:mm",
+                    Strings.locale(Strings.lang))
                         .format(new Date(proUntil));
                 plan.addView(mutedLabel(String.format(Locale.US,
                         T("PRO បើកដល់៖ %s"), when)));
@@ -2157,7 +4009,7 @@ public class MainActivity extends Activity {
         } else {
             plan.addView(mutedLabel(T("មុខងារកែសម្លេងទាំងអស់ ប្រើបានឥតគិតថ្លៃ")));
             plan.addView(mutedLabel(T("• មាន Ads បង្ហាញក្នុងកម្មវិធី")));
-            plan.addView(mutedLabel("• " + T("មើល Ads ៣ ដង ដើម្បីបើក PRO ឥតគិតថ្លៃ ២៤ ម៉ោង")));
+            plan.addView(mutedLabel("• " + T("មើល Ads ៣ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
         }
         col.addView(plan);
 
@@ -2173,13 +4025,15 @@ public class MainActivity extends Activity {
         upTitle.setTypeface(Typeface.DEFAULT_BOLD);
         upTitle.setTextColor(GOLD);
         upTitles.addView(upTitle);
-        upTitles.addView(mutedLabel(T("Upgrade ដើម្បីគ្មាន Ads និងបើកមុខងារ PRO ទាំងអស់")));
+        upTitles.addView(mutedLabel(T("PRO ដក Ads ចេញតែប៉ុណ្ណោះ")));
         upHead.addView(upTitles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         upgrade.addView(upHead);
         upgrade.addView(mutedLabel(proPrice != null
                 ? String.format(Locale.US, T("តម្លៃ PRO៖ %s / ខែ"), proPrice)
-                : T("តម្លៃ PRO៖ $2 / ខែ")));
+                : T("តម្លៃពី Google Play មិនទាន់ផ្ទុកទេ សូមរង់ចាំបន្តិច")));
+        upgrade.addView(mutedLabel(
+                T("ជាវប្រចាំខែ បន្តស្វ័យប្រវត្តិ។ បោះបង់បានគ្រប់ពេលក្នុង Google Play។")));
         controlCount++;
         Button upBtn = new Button(this);
         upBtn.setText(T("Upgrade ទៅ PRO"));
@@ -2192,6 +4046,7 @@ public class MainActivity extends Activity {
         upBg.setCornerRadius(dp(16));
         upBtn.setBackground(upBg);
         upBtn.setPadding(dp(16), dp(14), dp(16), dp(14));
+        upBtn.setMinimumHeight(dp(48));
         upBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(T("បើកផ្ទាំង Upgrade"));
@@ -2213,47 +4068,102 @@ public class MainActivity extends Activity {
                 T("បើកផ្ទាំង PRO"), new View.OnClickListener() {
                     @Override public void onClick(View v) { showProScreen(); }
                 }));
+        more.addView(actionButton(T("ជម្រើសឯកជនភាព Ads"),
+                T("ជម្រើសឯកជនភាព Ads"), new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        openPrivacyOptions();
+                    }
+                }));
+        more.addView(actionButton(
+                T("គោលការណ៍ឯកជនភាព (Privacy Policy)"),
+                T("គោលការណ៍ឯកជនភាព (Privacy Policy)"),
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        showPrivacyPolicy();
+                    }
+                }));
         more.addView(label(T("អំពីកម្មវិធី")));
-        more.addView(mutedLabel(T("ជំនាន់ 1.12 (code 13) — Audio Editor របស់ Lyly") + "\n" + T("MP3 encoder: LAME 3.100 (LGPL)")));
+        String versionName = "";
+        int versionCode = 0;
+        try {
+            PackageInfo pi = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0);
+            versionName = pi.versionName == null ? "" : pi.versionName;
+            versionCode = (int) (Build.VERSION.SDK_INT >= 28
+                    ? pi.getLongVersionCode() : pi.versionCode);
+        } catch (Exception ignored) { }
+        more.addView(mutedLabel(String.format(Locale.US,
+                T("ជំនាន់ %s (code %d) — Audio Editor របស់ Lyly"),
+                versionName, versionCode)
+                + "\n" + T("MP3 encoder: LAME 3.100 (LGPL)")
+                + "\n" + T("MP3 ត្រូវការ arm64 (ទូរស័ព្ទភាគច្រើន)។")));
         col.addView(more);
+        restoreToolState("settings");
     }
 
     /**
-     * Free-plan interstitial (real AdMob): 1 ad before each
-     * work screen; opens the screen on dismiss, and opens it
-     * anyway if the ad is not loaded. PRO skips ads.
+     * Free-plan interstitial, frequency capped: at most one
+     * per ProLogic.INTERSTITIAL_MIN_GAP_MS, never on every
+     * tile tap, and a double tap cannot queue a second ad.
+     * Within the cap (or no ad ready, or consent denied) the
+     * tool opens directly. PRO skips ads.
      */
     private void showInterstitialAd(final String op) {
-        pendingOp = op;
+        if (interstitialShowing || pendingOp != null) return;
         ensureAdsAndBilling();
-        if (ads == null || !ads.interstitialReady()) {
-            pendingOp = null;
+        long last = prefs().getLong("last_interstitial_ms", 0L);
+        boolean allowed = ProLogic.interstitialAllowed(isPro(), false,
+                last, System.currentTimeMillis());
+        if (!allowed || ads == null || !ads.canRequestAds()
+                || !ads.interstitialReady()) {
+            if (ads != null) ads.loadInterstitial();
             openTool(op, false);
             return;
         }
-        busy("");
+        pendingOp = op;
+        interstitialShowing = true;
+        prefs().edit().putLong("last_interstitial_ms",
+                System.currentTimeMillis()).apply();
         ads.showInterstitial(new AdsManager.Done() {
             @Override public void run() {
                 pendingOp = null;
+                interstitialShowing = false;
                 if (!isFinishing() && !isDestroyed()) openTool(op, false);
             }
         });
     }
 
     /**
-     * Watch Ads for PRO: 3 real AdMob rewarded ads in a row;
-     * an ad counts only on the earned-reward callback.
-     * PRO 24h only after the 3rd; quitting = no reward.
+     * Watch Ads for PRO (no ads only): 3 rewarded ads; an ad
+     * counts only on the earned-reward callback. PRO 24h only
+     * after the 3rd. Progress survives a language change
+     * (restore=true); quitting resets it. Not-loaded and
+     * consent-denied states are explained truthfully, with a
+     * privacy-options entry when consent blocks ads.
      */
-    private void showWatchAdsScreen() {
+    private void showWatchAdsScreen() { showWatchAdsScreen(false); }
+
+    private void showWatchAdsScreen(boolean restore) {
         currentOp = "watchads";
-        watchAdsWatched = 0;
+        if (restore) {
+            int tmp = prefs().getInt("watch_progress_tmp", -1);
+            if (tmp >= 0) watchAdsWatched = WatchAds.clampWatched(tmp);
+        } else {
+            watchAdsWatched = 0;
+        }
+        prefs().edit().putInt("watch_progress_tmp", watchAdsWatched)
+                .apply();
         ensureAdsAndBilling();
-        LinearLayout col = screenShell(T("មើល Ads (Watch Ads)"));
-        LinearLayout adCard = card(T("មើល Ads (Watch Ads)"));
-        adCard.addView(mutedLabel(T("មើល Ads ៣ ដង ដើម្បីបើក PRO ឥតគិតថ្លៃ ២៤ ម៉ោង")));
+        LinearLayout col = screenShell(T("មើល Ads (Watch Ads)"),
+                new Runnable() {
+                    @Override public void run() { onBackPressed(); }
+                });
+        LinearLayout adCard = card(null);
+        adCard.addView(mutedLabel(
+                T("មើល Ads ៣ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
         final TextView progressText = label(String.format(Locale.US,
-                T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"), 1));
+                T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"),
+                WatchAds.currentAd(watchAdsWatched)));
         progressText.setTextSize(17);
         progressText.setTypeface(Typeface.DEFAULT_BOLD);
         progressText.setTextColor(GOLD);
@@ -2261,31 +4171,76 @@ public class MainActivity extends Activity {
         final ProgressBar bar = new ProgressBar(this, null,
                 android.R.attr.progressBarStyleHorizontal);
         bar.setMax(WatchAds.REQUIRED);
-        bar.setProgress(0);
+        bar.setProgress(watchAdsWatched);
         adCard.addView(bar);
-        final TextView statusText = label(T("ចុចប៊ូតុងខាងក្រោម ដើម្បីមើល Ads"));
+        final TextView statusText = label(
+                T("ចុចប៊ូតុងខាងក្រោម ដើម្បីមើល Ads"));
         adCard.addView(statusText);
         final Button watchBtn = actionButton(
-                String.format(Locale.US, T("មើល Ads ទី %d"), 1),
+                String.format(Locale.US, T("មើល Ads ទី %d"),
+                        WatchAds.currentAd(watchAdsWatched)),
                 T("កំពុងផ្ទុក Ads…"), null);
         adCard.addView(watchBtn);
+        final Button privacyBtn = actionButton(
+                T("ជម្រើសឯកជនភាព Ads"), T("ជម្រើសឯកជនភាព Ads"), null);
+        privacyBtn.setVisibility(View.GONE);
+        adCard.addView(privacyBtn);
         final Button quitBtn = actionButton(
-                String.format(Locale.US, T("បោះបង់ (មើលបាន %d/3)"), 0),
+                String.format(Locale.US, T("បោះបង់ (មើលបាន %d/3)"),
+                        watchAdsWatched),
                 T("បោះបង់ Ads"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(T("បោះបង់ Ads"));
-                if (watchAdsWatched < WatchAds.REQUIRED) {
+                if (watchAdsWatched > 0
+                        && watchAdsWatched < WatchAds.REQUIRED) {
                     toast(String.format(Locale.US,
                             T("មើលបាន %d/3 Ads — មិនទាន់បាន PRO ទេ ត្រូវមើលឱ្យចប់ ៣ ដង"),
                             watchAdsWatched));
                 }
+                watchAdsWatched = 0;
+                prefs().edit().remove("watch_progress_tmp").apply();
                 showSettingsScreen();
             }
         });
         adCard.addView(quitBtn);
-        adCard.addView(mutedLabel(T("Ads ពិតពី Google AdMob — PRO គ្មាន Ads ទេ។")));
+        adCard.addView(mutedLabel(adsNoteText()));
         col.addView(adCard);
-        if (ads != null) ads.loadRewarded();
+
+        final Runnable refreshConsentUi = new Runnable() {
+            @Override public void run() {
+                if (ads != null && !ads.canRequestAds()) {
+                    statusText.setText(T("Ads មិនទាន់អនុញ្ញាតទេ។ បើកជម្រើសឯកជនភាព Ads ដើម្បីអនុញ្ញាត។"));
+                    privacyBtn.setVisibility(View.VISIBLE);
+                } else {
+                    privacyBtn.setVisibility(View.GONE);
+                }
+            }
+        };
+        privacyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (ads == null) return;
+                ads.showPrivacyOptions(new AdsManager.Ready() {
+                    @Override public void run(boolean adsAllowed) {
+                        refreshConsentUi.run();
+                        if (adsAllowed) {
+                            statusText.setText(
+                                    T("ចុចប៊ូតុងខាងក្រោម ដើម្បីមើល Ads"));
+                            ads.loadRewarded();
+                        }
+                        updateProBadge();
+                    }
+                });
+            }
+        });
+        if (ads != null) {
+            ads.init(false, new AdsManager.Ready() {
+                @Override public void run(boolean adsAllowed) {
+                    refreshConsentUi.run();
+                    if (adsAllowed) ads.loadRewarded();
+                }
+            });
+            refreshConsentUi.run();
+        }
 
         watchBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -2294,56 +4249,93 @@ public class MainActivity extends Activity {
                 watchBtn.setAlpha(0.45f);
                 statusText.setText(T("កំពុងផ្ទុក Ads…"));
                 if (ads == null) {
-                    statusText.setText(T("Ads ផ្ទុកមិនបានទេ — សូមសាកម្តងទៀតពេលក្រោយ"));
+                    statusText.setText(
+                            T("Ads ផ្ទុកមិនបានទេ — សូមសាកម្តងទៀតពេលក្រោយ"));
                     watchBtn.setEnabled(true);
                     watchBtn.setAlpha(1f);
                     return;
                 }
-                ads.showRewarded(new AdsManager.RewardDone() {
-                    @Override public void run(boolean earned) {
-                        if (isFinishing() || isDestroyed()) return;
-                        if (!earned) {
-                            statusText.setText(T("មើល Ads មិនចប់ទេ — មិនបានរាប់ទេ សូមមើលម្តងទៀត"));
+                // Retry consent first: a refusal earlier in the
+                // session must not block Watch Ads forever.
+                ads.init(true, new AdsManager.Ready() {
+                    @Override public void run(boolean adsAllowed) {
+                        if (!adsAllowed) {
+                            statusText.setText(T("Ads មិនទាន់អនុញ្ញាតទេ។ បើកជម្រើសឯកជនភាព Ads ដើម្បីអនុញ្ញាត។"));
+                            privacyBtn.setVisibility(View.VISIBLE);
                             watchBtn.setEnabled(true);
                             watchBtn.setAlpha(1f);
                             return;
                         }
-                        watchAdsWatched = WatchAds.afterAd(watchAdsWatched);
-                        bar.setProgress(watchAdsWatched);
-                        if (!WatchAds.isComplete(watchAdsWatched)) {
-                            progressText.setText(String.format(Locale.US,
-                                    T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"),
-                                    WatchAds.currentAd(watchAdsWatched)));
-                            statusText.setText(String.format(Locale.US,
-                                    T("មើល Ads ទី %d ចប់ហើយ — នៅ %d ទៀត"),
-                                    watchAdsWatched,
-                                    WatchAds.remaining(watchAdsWatched)));
-                            watchBtn.setText(String.format(Locale.US,
-                                    T("មើល Ads ទី %d"),
-                                    WatchAds.currentAd(watchAdsWatched)));
-                            quitBtn.setText(String.format(Locale.US,
-                                    T("បោះបង់ (មើលបាន %d/3)"),
-                                    watchAdsWatched));
-                            watchBtn.setEnabled(true);
-                            watchBtn.setAlpha(1f);
-                            return;
-                        }
-                        grantPro24h();
-                        progressText.setText(String.format(Locale.US,
-                                T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"), 3));
-                        statusText.setText(T("អរគុណ! បើក PRO ឥតគិតថ្លៃ ២៤ ម៉ោងហើយ"));
-                        toast(T("អរគុណ! បើក PRO ឥតគិតថ្លៃ ២៤ ម៉ោងហើយ"));
-                        watchBtn.setEnabled(false);
-                        watchBtn.setAlpha(0.45f);
-                        quitBtn.setText(T("ត្រឡប់ទៅការកំណត់"));
+                        privacyBtn.setVisibility(View.GONE);
+                        showOneRewarded(statusText, progressText, bar,
+                                watchBtn, quitBtn, privacyBtn);
                     }
                 });
             }
         });
     }
 
+    private void showOneRewarded(final TextView statusText,
+            final TextView progressText, final ProgressBar bar,
+            final Button watchBtn, final Button quitBtn,
+            final Button privacyBtn) {
+        ads.showRewarded(new AdsManager.RewardDone() {
+            @Override public void run(int result) {
+                if (isFinishing() || isDestroyed()) return;
+                watchBtn.setEnabled(true);
+                watchBtn.setAlpha(1f);
+                if (result == AdsManager.REWARD_NOT_LOADED) {
+                    statusText.setText(
+                            T("Ads មិនទាន់រួចទេ សូមរង់ចាំបន្តិច ហើយចុចម្តងទៀត"));
+                    return;
+                }
+                if (result == AdsManager.REWARD_CONSENT_DENIED) {
+                    statusText.setText(T("Ads មិនទាន់អនុញ្ញាតទេ។ បើកជម្រើសឯកជនភាព Ads ដើម្បីអនុញ្ញាត។"));
+                    privacyBtn.setVisibility(View.VISIBLE);
+                    return;
+                }
+                if (result != AdsManager.REWARD_EARNED) {
+                    statusText.setText(
+                            T("មើល Ads មិនចប់ទេ — មិនបានរាប់ទេ សូមមើលម្តងទៀត"));
+                    return;
+                }
+                watchAdsWatched = WatchAds.afterAd(watchAdsWatched);
+                prefs().edit().putInt("watch_progress_tmp",
+                        watchAdsWatched).apply();
+                bar.setProgress(watchAdsWatched);
+                if (!WatchAds.isComplete(watchAdsWatched)) {
+                    progressText.setText(String.format(Locale.US,
+                            T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"),
+                            WatchAds.currentAd(watchAdsWatched)));
+                    statusText.setText(String.format(Locale.US,
+                            T("មើល Ads ទី %d ចប់ហើយ — នៅ %d ទៀត"),
+                            watchAdsWatched,
+                            WatchAds.remaining(watchAdsWatched)));
+                    watchBtn.setText(String.format(Locale.US,
+                            T("មើល Ads ទី %d"),
+                            WatchAds.currentAd(watchAdsWatched)));
+                    quitBtn.setText(String.format(Locale.US,
+                            T("បោះបង់ (មើលបាន %d/3)"), watchAdsWatched));
+                    return;
+                }
+                grantPro24h();
+                watchAdsWatched = 0;
+                prefs().edit().remove("watch_progress_tmp").apply();
+                bar.setProgress(WatchAds.REQUIRED);
+                progressText.setText(String.format(Locale.US,
+                        T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"), 3));
+                statusText.setText(T("អរគុណ! PRO គ្មាន Ads ២៤ ម៉ោងហើយ"));
+                toast(T("អរគុណ! PRO គ្មាន Ads ២៤ ម៉ោងហើយ"));
+                watchBtn.setEnabled(false);
+                watchBtn.setAlpha(0.45f);
+                quitBtn.setText(T("ត្រឡប់ទៅការកំណត់"));
+            }
+        });
+    }
+
     // ------------------------------------------------------------------
-    // PRO screen: Play Billing subscription pro_monthly ($2/month)
+    // PRO screen: Play Billing subscription pro_monthly.
+    // PRO = no ads only; price from Play only; short terms.
     // ------------------------------------------------------------------
     private void showProScreen() {
         ensureAdsAndBilling();
@@ -2351,28 +4343,27 @@ public class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(20), dp(10), dp(20), dp(6));
         TextView benefits = new TextView(this);
-        benefits.setText(T("មុខងារ PRO\n")
-                + T("• Multi-track Edit — លាយច្រើនបទ កែសម្លេងនីមួយៗ\n")
-                + T("• Mix — លាយសម្លេង ២ បញ្ចូលគ្នា\n")
-                + T("• Split — បំបែកឯកសារ\n")
-                + T("• Insert — បញ្ចូលសម្លេងចូលកណ្តាលបទ\n")
-                + T("• Noise Remover — ដកសម្លេងរំខានមូលដ្ឋាន\n")
-                + T("• Text to Audio — អត្ថបទទៅសម្លេង\n")
-                + T("• Speech to Text — សម្លេងទៅអត្ថបទ\n")
-                + T("• Sound Mastering\n")
-                + T("• Convert to WAV — ប្តូរទៅ WAV\n")
-                + T("• Equalizer — កែតាមប្រេកង់\n")
-                + T("• Voice Changer — ប្តូរសម្លេង\n")
-                + T("• គ្មាន Ads ទេ"));
+        benefits.setText(T("PRO = គ្មាន Ads តែប៉ុណ្ណោះ។ មុខងារទាំងអស់ប្រើបានឥតគិតថ្លៃ។"));
         benefits.setTextSize(15);
         col.addView(benefits);
         TextView price = new TextView(this);
         price.setText("\n" + (proPrice != null
                 ? String.format(Locale.US, T("តម្លៃ PRO៖ %s / ខែ"), proPrice)
-                : T("តម្លៃ PRO៖ $2 / ខែ")));
+                : T("តម្លៃពី Google Play មិនទាន់ផ្ទុកទេ សូមរង់ចាំបន្តិច")));
         price.setTextSize(15);
         price.setTypeface(Typeface.DEFAULT_BOLD);
+        proPriceView = price;
         col.addView(price);
+        TextView terms = new TextView(this);
+        terms.setText(T("ជាវប្រចាំខែ បន្តស្វ័យប្រវត្តិ។ បោះបង់បានគ្រប់ពេលក្នុង Google Play។"));
+        terms.setTextSize(13);
+        col.addView(terms);
+        if (AdsConfig.usingTestIds()) {
+            TextView testNote = new TextView(this);
+            testNote.setText(T("Ads សាកល្បងក្នុងជំនាន់នេះ — គ្មានចំណូលទេ"));
+            testNote.setTextSize(13);
+            col.addView(testNote);
+        }
         if (isPro()) {
             TextView on = new TextView(this);
             on.setText(T("PRO បើកហើយ"));
@@ -2385,9 +4376,15 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 busy("");
                 ensureAdsAndBilling();
-                billingUserAction = true;
-                if (billing != null) billing.buy();
-                else toast(T("ទិញមិនបានទេ — សូមសាកម្តងទៀត"));
+                if (billing == null) {
+                    toast(T("ទិញមិនបានទេ — សូមសាកម្តងទៀត"));
+                    return;
+                }
+                if (!billing.priceLoaded()) {
+                    // Buy is queued until the product loads.
+                    toast(T("តម្លៃពី Google Play មិនទាន់ផ្ទុកទេ សូមរង់ចាំបន្តិច"));
+                }
+                billing.buy();
             }
         }));
         col.addView(actionButton(T("ស្តារ PRO ដែលបានទិញ (Restore)"),
@@ -2395,7 +4392,6 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 busy("");
                 ensureAdsAndBilling();
-                billingUserAction = true;
                 if (billing != null) billing.restore();
                 else toast(T("រកមិនឃើញ PRO ដែលបានទិញទេ"));
             }
@@ -2405,14 +4401,12 @@ public class MainActivity extends Activity {
                 new View.OnClickListener() {
             @Override public void onClick(View v) { showPrivacyPolicy(); }
         }));
-        if (ads != null && ads.privacyOptionsRequired()) {
-            col.addView(actionButton(T("ជម្រើសឯកជនភាព Ads"),
-                    T("ជម្រើសឯកជនភាព Ads"), new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    ads.showPrivacyOptions(null);
-                }
-            }));
-        }
+        col.addView(actionButton(T("ជម្រើសឯកជនភាព Ads"),
+                T("ជម្រើសឯកជនភាព Ads"), new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                openPrivacyOptions();
+            }
+        }));
         ScrollView sv = new ScrollView(this);
         sv.addView(col);
         new AlertDialog.Builder(this)
@@ -2432,7 +4426,7 @@ public class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this)
                 .setTitle(T("គោលការណ៍ឯកជនភាព (Privacy Policy)"))
-                .setMessage(T("គណនី និងឯកសារសម្លេងរបស់អ្នក នៅលើទូរស័ព្ទរបស់អ្នកតែប៉ុណ្ណោះ មិនផ្ញើទៅ server ទេ។ Google AdMob អាចប្រើលេខសម្គាល់ Ads ដើម្បីបង្ហាញ Ads ហើយ Google Play ដំណើរការការទិញ PRO។ អ្នកអាចប្តូរជម្រើសឯកជនភាព Ads ក្នុងផ្ទាំង PRO បាន។"))
+                .setMessage(T("គណនី និងឯកសារសម្លេងរបស់អ្នក នៅលើទូរស័ព្ទរបស់អ្នកតែប៉ុណ្ណោះ មិនផ្ញើទៅ server ទេ។ Google AdMob អាចប្រើលេខសម្គាល់ Ads ដើម្បីបង្ហាញ Ads ហើយ Google Play ដំណើរការការទិញ PRO។ អ្នកអាចប្តូរជម្រើសឯកជនភាព Ads ក្នុងការកំណត់បាន។"))
                 .setPositiveButton(T("យល់ហើយ"), null)
                 .show();
     }
@@ -2462,7 +4456,18 @@ public class MainActivity extends Activity {
     }
 
     private void openTool(String op, boolean keepFiles) {
-        stopPlayer();
+        // Preserve settings + preview position across rebuilds
+        // (picker return, ad, navigation). The new screen's
+        // liveRow adopts the preview if the files still match,
+        // or releases it if they changed.
+        // File slots are per-tool: keepFiles=false starts this
+        // tool with empty slots; keepFiles=true keeps this tool's
+        // own slots. Other tools' slots are never touched.
+        leaveMicTools(op);
+        captureToolState();
+        pausePlayer();
+        busyViews.clear();
+        files = toolFiles.open(op, keepFiles);
         currentOp = op;
         if (toolView != null) { content.removeView(toolView); toolView = null; }
         createView.setVisibility(View.GONE);
@@ -2513,6 +4518,15 @@ public class MainActivity extends Activity {
 
         toolView = sv;
         content.addView(toolView);
+        restoreToolState(op);
+        Integer scrollY = scrollByOp.get(op);
+        if (scrollY != null && scrollY > 0) {
+            final int y = scrollY;
+            sv.post(new Runnable() {
+                @Override public void run() { sv.scrollTo(0, y); }
+            });
+        }
+        if (liveSync != null && live != null) liveSync.run();
     }
 
     private EditText outputNameField(LinearLayout parent, String defaultPrefix) {
@@ -2526,9 +4540,10 @@ public class MainActivity extends Activity {
     private String outName(EditText field, String prefix, String ext) {
         String custom = field == null ? "" : field.getText().toString().trim();
         if (!custom.isEmpty()) {
-            custom = custom.replaceAll("[^A-Za-z0-9._-]", "_");
-            if (!custom.toLowerCase().endsWith(ext)) custom += ext;
-            return custom;
+            // Khmer/Unicode names are preserved; only illegal
+            // characters are replaced, long names truncated safely.
+            String cleaned = OutputNames.sanitize(custom, ext);
+            if (!cleaned.isEmpty()) return cleaned;
         }
         return prefix + "-" + stamp() + ext;
     }
@@ -2539,14 +4554,26 @@ public class MainActivity extends Activity {
 
     private interface Job { List<File> run() throws Exception; }
 
-    /** Runs a job with named progress, then success/error dialog. */
+    /**
+     * Runs a job on the single heavy executor, then success/error
+     * dialog and immediate playback of the result. Double taps are
+     * ignored while a job runs (buttons grey out; no panel/toast).
+     */
     private void runJob(final String actionName, final Job job) {
         busy(actionName);
+        if (!acquireJob()) return;
+        final String opAtStart = currentOp;
         final ProgressDialog pd = showProgress("");
-        new Thread(new Runnable() {
+        // Free preview PCM memory for the export decode; position
+        // is saved and restored on the next Play.
+        if (live != null) stopLive();
+        releasePlayer();
+        final List<Uri> slotSnapshot = new ArrayList<Uri>(files);
+        safeHeavy(new Runnable() {
             @Override public void run() {
                 List<File> made = null;
                 String err = null;
+                jobSlots.set(slotSnapshot);
                 try {
                     made = job.run();
                     if (made != null) for (File f : made) copyToMediaStore(f);
@@ -2554,46 +4581,99 @@ public class MainActivity extends Activity {
                     err = t.getMessage();
                     if (err == null || err.trim().isEmpty()) err = t.toString();
                 }
+                jobSlots.remove();
                 final List<File> done = made;
                 final String e = err;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         dismissProgress(pd);
-                        if (isFinishing() || isDestroyed()) return;
+                        releaseJob();
+                        // Result is already saved + copied and
+                        // listed in Outputs, whatever screen the
+                        // user is on now. Dialog/autoplay only
+                        // on the screen that started the job.
+                        int action = FileLogic.jobCompletion(
+                                opAtStart != null
+                                        && opAtStart.equals(currentOp),
+                                isFinishing() || isDestroyed());
+                        if (action == FileLogic.JOB_SILENT) return;
                         if (e != null) {
+                            if (action == FileLogic.JOB_TOAST) {
+                                toast(T("ធ្វើមិនបាន") + "៖ " + e);
+                                return;
+                            }
                             new AlertDialog.Builder(MainActivity.this)
                                     .setTitle(T("ធ្វើមិនបាន"))
                                     .setMessage(T("មានបញ្ហា៖ ") + e + T("\n\nសូមសាកឯកសារផ្សេង ឬឯកសារខ្លីជាងនេះ។"))
                                     .setPositiveButton(T("យល់ហើយ"), null)
                                     .show();
+                        } else if (action == FileLogic.JOB_TOAST) {
+                            if (done != null && !done.isEmpty()) {
+                                toast(T("រក្សាទុកហើយ៖ ")
+                                        + done.get(0).getName());
+                            }
+                            if (outputsView.getVisibility()
+                                    == View.VISIBLE) {
+                                refreshOutputs();
+                            }
                         } else {
-                            // Done -> listen immediately.
-                            if (done != null && !done.isEmpty())
+                            // Done -> listen immediately (audio
+                            // only: .txt/.mp4 never autoplay).
+                            if (done != null && !done.isEmpty()
+                                    && FileLogic.shouldAutoplay(
+                                            done.get(0).getName()))
                                 playPreview(SimpleFileProvider.uriFor(done.get(0)), 0);
                             StringBuilder sb = new StringBuilder(T("រួចហើយ! ឯកសារនៅក្នុង Outputs៖\n"));
                             if (done != null) for (File f : done) sb.append("• ").append(f.getName()).append("\n");
-                            new AlertDialog.Builder(MainActivity.this)
+                            AlertDialog.Builder builder =
+                                    new AlertDialog.Builder(MainActivity.this)
                                     .setTitle(T("ជោគជ័យ"))
-                                    .setMessage(sb.toString())
+                                    .setMessage(sb.toString());
+                            if (done != null && done.size() > 1) {
+                                // Every piece playable immediately
+                                // (Split): one short play row each.
+                                LinearLayout rows = new LinearLayout(
+                                        MainActivity.this);
+                                rows.setOrientation(LinearLayout.VERTICAL);
+                                rows.setPadding(dp(16), dp(4), dp(16), dp(4));
+                                for (final File f : done) {
+                                    if (!FileLogic.shouldAutoplay(
+                                            f.getName())) continue;
+                                    rows.addView(smallBtn(
+                                            T("ចាក់") + "  " + f.getName(),
+                                            T("ចាក់ ") + f.getName(),
+                                            new View.OnClickListener() {
+                                        @Override public void onClick(View v) {
+                                            playPreview(SimpleFileProvider
+                                                    .uriFor(f), 0);
+                                        }
+                                    }));
+                                }
+                                builder.setView(rows);
+                            }
+                            builder
                                     .setPositiveButton(T("មើល Outputs"), new android.content.DialogInterface.OnClickListener() {
                                         @Override public void onClick(android.content.DialogInterface d, int w) {
                                             busy(T("បើក Outputs ឯកសារ"));
                                             showOutputs();
                                         }
                                     })
-                                    .setNegativeButton(T("នៅផ្ទាំងនេះ"), null)
-                                    .setNeutralButton(T("ចាក់ភ្លាម"), new android.content.DialogInterface.OnClickListener() {
+                                    .setNegativeButton(T("នៅផ្ទាំងនេះ"), null);
+                            if (done != null && !done.isEmpty()
+                                    && FileLogic.shouldAutoplay(
+                                            done.get(0).getName())) {
+                                builder.setNeutralButton(T("ចាក់ភ្លាម"), new android.content.DialogInterface.OnClickListener() {
                                         @Override public void onClick(android.content.DialogInterface d, int w) {
-                                            if (done != null && !done.isEmpty())
-                                                playPreview(SimpleFileProvider.uriFor(done.get(0)), 0);
+                                            playPreview(SimpleFileProvider.uriFor(done.get(0)), 0);
                                         }
-                                    })
-                                    .show();
+                                    });
+                            }
+                            builder.show();
                         }
                     }
                 });
             }
-        }).start();
+        });
     }
 
     private List<File> one(File f) {
@@ -2603,14 +4683,53 @@ public class MainActivity extends Activity {
     }
 
     private AudioEngine.Pcm decodeSlot(int slot) throws Exception {
-        Uri u = fileAt(slot);
+        List<Uri> snapshot = jobSlots.get();
+        Uri u = snapshot != null
+                ? (slot >= 0 && slot < snapshot.size()
+                        ? snapshot.get(slot) : null)
+                : fileAt(slot);
         if (u == null) throw new Exception(T("មិនទាន់ជ្រើសឯកសារទេ។"));
         return AudioEngine.decode(this, u);
+    }
+
+    /** Decode only [start,end) of a slot (Trim / video extract):
+     *  the rest of a long file is never decoded. */
+    private AudioEngine.Pcm decodeRangeSlot(int slot, double start,
+            double end) throws Exception {
+        List<Uri> snapshot = jobSlots.get();
+        Uri u = snapshot != null
+                ? (slot >= 0 && slot < snapshot.size()
+                        ? snapshot.get(slot) : null)
+                : fileAt(slot);
+        if (u == null) throw new Exception(T("មិនទាន់ជ្រើសឯកសារទេ។"));
+        return AudioEngine.decodeRange(this, u, start, end);
+    }
+
+    /**
+     * Best output format from probed rates/channels/durations, or
+     * null if any probe failed (caller then decodes first and
+     * lets the engine decide). Lets Merge/Multi decode+resample
+     * one track at a time instead of holding every original.
+     */
+    private int[] probedBestFormat(List<Uri> uris, boolean sumDuration) {
+        int[] rates = new int[uris.size()];
+        int[] chans = new int[uris.size()];
+        double dur = 0;
+        for (int i = 0; i < uris.size(); i++) {
+            double[] info = probeInfoBlocking(uris.get(i));
+            if (info[1] <= 0 || info[2] <= 0) return null;
+            rates[i] = (int) info[1];
+            chans[i] = (int) info[2];
+            double d = info[0] > 0 ? info[0] : 0;
+            dur = sumDuration ? dur + d : Math.max(dur, d);
+        }
+        return AudioEngine.bestFormatFor(rates, chans, dur);
     }
 
     // ---- 1) Trim screen ----
     private void buildTrimScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
+        lp.softLimitOn = false; // export trim does not soft-limit
         final Runnable[] syncBox = new Runnable[1];
         final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
@@ -2622,12 +4741,12 @@ public class MainActivity extends Activity {
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
 
-        final double dur = fileAt(0) == null ? 60 : Math.max(1,
-                AudioEngine.probeDurationSec(this, fileAt(0)));
+        final double dur = sliderDurationSec(fileAt(0));
         LinearLayout c2 = card(T("២. កំណត់ពេលកាត់"));
-        final SeekBar startSb = slider(c2, T("ចាប់ផ្តើម៖ %d (x0.1 វិនាទី)"), (int) (dur * 10), 0);
+        final SeekBar startSb = slider(c2, T("ចាប់ផ្តើម៖ %d (x0.1 វិនាទី)"),
+                sliderSteps(dur), 0);
         final SeekBar endSb = slider(c2, T("បញ្ចប់៖ %d (x0.1 វិនាទី)"),
-                (int) (dur * 10), (int) (dur * 10));
+                sliderSteps(dur), sliderSteps(dur));
         c2.addView(label(T("ឬដាក់លេខវិនាទីផ្ទាល់៖")));
         LinearLayout nums = new LinearLayout(this);
         nums.setOrientation(LinearLayout.HORIZONTAL);
@@ -2636,13 +4755,9 @@ public class MainActivity extends Activity {
         nums.addView(startNum, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         nums.addView(endNum, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         c2.addView(nums);
-        c2.addView(actionButton(T("ប្រើលេខពីប្រអប់"), T("អានលេខវិនាទី"), new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                startSb.setProgress((int) (parseNum(startNum, 0) * 10));
-                endSb.setProgress((int) (parseNum(endNum, dur) * 10));
-                toast(T("កំណត់ពេលហើយ"));
-            }
-        }));
+        // Typed seconds apply immediately, no extra button.
+        bindSecondsField(startNum, startSb);
+        bindSecondsField(endNum, endSb);
         syncBox[0] = new Runnable() {
             @Override public void run() {
                 lp.loopStartSec = startSb.getProgress() / 10.0;
@@ -2665,7 +4780,18 @@ public class MainActivity extends Activity {
         final SeekBar fadeSb = slider(c3, T("រយៈពេល Fade៖ %d (x0.1 វិនាទី)"), 50, 10);
         final CheckBox normalize = toggle(T("Normalize — កែសម្លេងឱ្យស្មើកម្រិត"), false);
         c3.addView(normalize);
+        wireNormalize(normalize, lp);
         col.addView(c3);
+        // Preview the same fades export applies (polled sync).
+        final Runnable trimSync = syncBox[0];
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                trimSync.run();
+                double fs = fadeSb.getProgress() / 10.0;
+                lp.fadeInSec = fadeIn.isChecked() ? fs : 0;
+                lp.fadeOutSec = fadeOut.isChecked() ? fs : 0;
+            }
+        };
 
         final EditText nameF = outputNameField(col, "trim");
         col.addView(saveFormatButtons(new FormatAction() {
@@ -2680,13 +4806,13 @@ public class MainActivity extends Activity {
                 final String out = outName(nameF, "trim", extFor(format));
                 runJob(T("Trim កាត់ខ្លី"), new Job() {
                     @Override public List<File> run() throws Exception {
-                        AudioEngine.Pcm pcm = AudioEngine.trim(decodeSlot(0), start, end);
+                        AudioEngine.Pcm pcm =
+                                decodeRangeSlot(0, start, end);
                         if (pcm.data.length == 0) throw new Exception(T("ផ្នែកដែលកាត់ទទេ។"));
                         pcm = AudioEngine.fade(pcm, fi ? fadeSec : 0, fo ? fadeSec : 0);
                         if (norm) pcm = AudioEngine.normalize(pcm, 0.95);
                         File f = new File(outputsDir(), out);
-                        writeFormat(pcm, f, format);
-                        return one(f);
+                        return one(writeFormat(pcm, f, format));
                     }
                 });
             }
@@ -2696,6 +4822,7 @@ public class MainActivity extends Activity {
     // ---- 2) Split screen ----
     private void buildSplitScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
+        lp.softLimitOn = false; // export split does not soft-limit
         final Runnable[] syncBox = new Runnable[1];
         final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
@@ -2707,29 +4834,64 @@ public class MainActivity extends Activity {
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
 
-        final double dur = fileAt(0) == null ? 60 : Math.max(1,
-                AudioEngine.probeDurationSec(this, fileAt(0)));
+        final double probeDur = fileAt(0) == null ? -1
+                : probeDur(fileAt(0));
+        final double dur = sliderDurationSec(fileAt(0));
         LinearLayout c2 = card(T("២. របៀបបំបែក"));
         final RadioGroup mode = radioChoice(c2, new String[]{
                 T("បំបែកត្រង់ចំណុចមួយ (ជា ២ ឯកសារ)"),
                 T("បំបែកស្មើគ្នា (ច្រើនឯកសារ)")}, 0);
         final SeekBar atSb = slider(c2, T("បំបែកត្រង់៖ %d (x0.1 វិនាទី)"),
-                (int) (dur * 10), (int) (dur * 5));
+                sliderSteps(dur), sliderSteps(dur) / 2);
+        final EditText atNum = numberField(
+                String.format(Locale.US, "%.1f", dur / 2));
+        c2.addView(atNum);
+        bindSecondsField(atNum, atSb);
         c2.addView(label(T("ចំនួនផ្នែកស្មើគ្នា៖")));
         final RadioGroup parts = radioChoice(c2, new String[]{T("២ ផ្នែក"), T("៣ ផ្នែក"), T("៤ ផ្នែក")}, 0);
         final CheckBox fadeEach = toggle(T("Fade in/out ខ្លីៗ គ្រប់ផ្នែក"), true);
         final double splitDur = dur;
+        // Preview any piece: short numbered buttons set the loop
+        // region to that piece and play it immediately.
+        final int[] previewPiece = new int[]{0};
+        LinearLayout pieceRow = new LinearLayout(this);
+        pieceRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < 4; i++) {
+            final int piece = i;
+            pieceRow.addView(smallBtn(String.valueOf(i + 1),
+                    T("ចាក់សាក"), new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    previewPiece[0] = piece;
+                    if (syncBox[0] != null) syncBox[0].run();
+                    startLive(new int[]{0}, lp, liveSyncRun,
+                            lp.loopStartSec);
+                }
+            }), new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
         syncBox[0] = new Runnable() {
             @Override public void run() {
-                lp.loopStartSec = 0;
-                if (mode.getCheckedRadioButtonId() == 1)
-                    lp.loopEndSec = atSb.getProgress() / 10.0;
-                else
-                    lp.loopEndSec = splitDur
-                            / (parts.getCheckedRadioButtonId() + 1);
+                double start, end;
+                if (mode.getCheckedRadioButtonId() == 1) {
+                    double at = atSb.getProgress() / 10.0;
+                    if (previewPiece[0] <= 0) { start = 0; end = at; }
+                    else { start = at; end = splitDur; }
+                } else {
+                    int count = parts.getCheckedRadioButtonId() + 1;
+                    int piece = Math.min(previewPiece[0], count - 1);
+                    start = splitDur * piece / count;
+                    end = splitDur * (piece + 1) / count;
+                }
+                lp.loopStartSec = start;
+                lp.loopEndSec = end;
+                double fade = Math.min(0.05,
+                        Math.max(0, (end - start) / 2));
+                lp.fadeInSec = fadeEach.isChecked() ? fade : 0;
+                lp.fadeOutSec = fadeEach.isChecked() ? fade : 0;
             }
         };
         c2.addView(fadeEach);
+        c2.addView(pieceRow);
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "split");
@@ -2740,7 +4902,11 @@ public class MainActivity extends Activity {
                 final int partCount = parts.getCheckedRadioButtonId() + 1;
                 final double at = atSb.getProgress() / 10.0;
                 final boolean fade = fadeEach.isChecked();
-                final String base = outName(nameF, "split", extFor(format)).replace(extFor(format), "");
+                // Strip only the final extension occurrence.
+                final String base = OutputNames.stripExtension(
+                        outName(nameF, "split", extFor(format)),
+                        extFor(format));
+                final boolean probeKnown = probeDur > 0;
                 runJob(T("Split បំបែក"), new Job() {
                     @Override public List<File> run() throws Exception {
                         AudioEngine.Pcm pcm = decodeSlot(0);
@@ -2750,18 +4916,39 @@ public class MainActivity extends Activity {
                         if (equal) {
                             pieces = AudioEngine.splitEqual(pcm, partCount);
                         } else {
-                            double cut = Math.max(0.1, Math.min(at, total - 0.1));
+                            double cut = at;
+                            // Unknown probe duration: the untouched
+                            // default (half the cap) means half the
+                            // real file, not a 0.1 s tail piece.
+                            if (!probeKnown && cut >= total - 0.1) {
+                                cut = total / 2;
+                            }
+                            cut = Math.max(0.1, Math.min(cut, total - 0.1));
                             pieces = new AudioEngine.Pcm[]{
                                     AudioEngine.trim(pcm, 0, cut),
                                     AudioEngine.trim(pcm, cut, total)};
                         }
                         List<File> made = new ArrayList<File>();
-                        for (int i = 0; i < pieces.length; i++) {
-                            AudioEngine.Pcm piece = fade
-                                    ? AudioEngine.fade(pieces[i], 0.05, 0.05) : pieces[i];
-                            File f = new File(outputsDir(), base + "-" + (i + 1) + extFor(format));
-                            writeFormat(piece, f, format);
-                            made.add(f);
+                        try {
+                            for (int i = 0; i < pieces.length; i++) {
+                                double fadeSec = Math.min(0.05,
+                                        pieces[i].durationSec() / 2);
+                                AudioEngine.Pcm piece = fade
+                                        ? AudioEngine.fade(pieces[i],
+                                                fadeSec, fadeSec)
+                                        : pieces[i];
+                                File f = new File(outputsDir(),
+                                        base + "-" + (i + 1)
+                                                + extFor(format));
+                                made.add(writeFormat(piece, f, format));
+                            }
+                        } catch (Throwable t) {
+                            // No partial/stale pieces left behind.
+                            for (File f : made) {
+                                try { f.delete(); } catch (Throwable ignored) { }
+                            }
+                            if (t instanceof Exception) throw (Exception) t;
+                            throw new Exception(String.valueOf(t.getMessage()));
                         }
                         return made;
                     }
@@ -2780,15 +4967,20 @@ public class MainActivity extends Activity {
             }
         };
         lp.sequence = true;
+        lp.softLimitOn = false; // crossfade gains sum to 1, as export
         if (files.isEmpty()) { files.add(null); files.add(null); }
         LinearLayout c1 = card(T("១. បញ្ជីឯកសារ (តាមលំដាប់ភ្ជាប់)"));
         double totalDur = 0;
+        boolean totalUnknown = false;
         for (int i = 0; i < files.size(); i++) {
             final int slot = i;
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             TextView nm = label((i + 1) + ". " + fileName(fileAt(i)));
+            if (fileAt(i) != null) {
+                requestFileName(fileAt(i), nm, (i + 1) + ". ");
+            }
             row.addView(nm, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             row.addView(smallBtn("", T("ជ្រើសឯកសារទី ") + (i + 1), new View.OnClickListener() {
                 @Override public void onClick(View v) {
@@ -2824,8 +5016,9 @@ public class MainActivity extends Activity {
             }));
             c1.addView(row);
             if (fileAt(i) != null) {
-                double d = AudioEngine.probeDurationSec(this, fileAt(i));
+                double d = probeDur(fileAt(i));
                 if (d > 0) totalDur += d;
+                else totalUnknown = true;
             }
         }
         if (files.size() < 6) {
@@ -2837,7 +5030,9 @@ public class MainActivity extends Activity {
                 }
             }));
         }
-        c1.addView(mutedLabel(T("រយៈពេលសរុបប្រហែល៖ ") + fmtSec(totalDur)));
+        c1.addView(mutedLabel(T("រយៈពេលសរុបប្រហែល៖ ")
+                + (totalUnknown ? fmtSec(totalDur) + " + ?"
+                        : fmtSec(totalDur))));
         c1.addView(liveRow(new int[]{0, 1, 2, 3, 4, 5}, lp, liveSyncRun));
         col.addView(c1);
 
@@ -2850,6 +5045,7 @@ public class MainActivity extends Activity {
         };
         final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីភ្ជាប់"), false);
         c2.addView(normalize);
+        wireNormalize(normalize, lp);
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "merge");
@@ -2863,15 +5059,22 @@ public class MainActivity extends Activity {
                 final String out = outName(nameF, "merge", extFor(format));
                 runJob(T("Merge ភ្ជាប់គ្នា"), new Job() {
                     @Override public List<File> run() throws Exception {
+                        final int[] mergeFmt =
+                                probedBestFormat(chosen, true);
                         AudioEngine.Pcm[] parts = new AudioEngine.Pcm[chosen.size()];
                         for (int i = 0; i < chosen.size(); i++) {
-                            parts[i] = AudioEngine.decode(MainActivity.this, chosen.get(i));
+                            AudioEngine.Pcm decoded = AudioEngine.decode(
+                                    MainActivity.this, chosen.get(i));
+                            // Resample now and drop the original:
+                            // peak memory stays near one output.
+                            parts[i] = mergeFmt == null ? decoded
+                                    : AudioEngine.resample(decoded,
+                                            mergeFmt[0], mergeFmt[1]);
                         }
                         AudioEngine.Pcm result = AudioEngine.concatMany(parts, xf);
                         if (norm) result = AudioEngine.normalize(result, 0.95);
                         File f = new File(outputsDir(), out);
-                        writeFormat(result, f, format);
-                        return one(f);
+                        return one(writeFormat(result, f, format));
                     }
                 });
             }
@@ -2899,17 +5102,14 @@ public class MainActivity extends Activity {
         final SeekBar delay = slider(c2, T("បទទី ២ ចាប់ផ្តើមយឺត៖ %d (x0.1 វិនាទី)"), 300, 0);
         syncBox[0] = new Runnable() {
             @Override public void run() {
-                double[] g = new double[8]; java.util.Arrays.fill(g, 1);
-                g[0] = vol1.getProgress() / 100.0;
-                g[1] = vol2.getProgress() / 100.0;
-                lp.trackGain = g;
-                double[] d = new double[8];
-                d[1] = delay.getProgress() / 10.0;
-                lp.trackDelaySec = d;
+                lp.trackGain[0] = vol1.getProgress() / 100.0;
+                lp.trackGain[1] = vol2.getProgress() / 100.0;
+                lp.trackDelaySec[1] = delay.getProgress() / 10.0;
             }
         };
-        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីលាយ (កុំឱ្យសម្លេងបែក)"), true);
+        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីលាយ (កុំឱ្យសម្លេងបែក)"), false);
         c2.addView(normalize);
+        wireNormalize(normalize, lp);
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "mix");
@@ -2927,8 +5127,7 @@ public class MainActivity extends Activity {
                                 decodeSlot(0), decodeSlot(1), v1, v2, d);
                         if (norm) result = AudioEngine.normalize(result, 0.95);
                         File f = new File(outputsDir(), out);
-                        writeFormat(result, f, format);
-                        return one(f);
+                        return one(writeFormat(result, f, format));
                     }
                 });
             }
@@ -2938,6 +5137,8 @@ public class MainActivity extends Activity {
     // ---- 5) Insert screen ----
     private void buildInsertScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
+        lp.insertMode = true;   // true splice preview, as export
+        lp.softLimitOn = false; // base/insert peaks match export
         final Runnable[] syncBox = new Runnable[1];
         final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
@@ -2950,24 +5151,30 @@ public class MainActivity extends Activity {
         c1.addView(liveRow(new int[]{0, 1}, lp, liveSyncRun));
         col.addView(c1);
 
-        final double dur = fileAt(0) == null ? 60 : Math.max(1,
-                AudioEngine.probeDurationSec(this, fileAt(0)));
+        final double dur = sliderDurationSec(fileAt(0));
         LinearLayout c2 = card(T("២. ទីតាំងបញ្ចូល"));
         final SeekBar atSb = slider(c2, T("បញ្ចូលត្រង់៖ %d (x0.1 វិនាទី)"),
-                (int) (dur * 10), 0);
+                sliderSteps(dur), 0);
+        final EditText atNum = numberField("0");
+        c2.addView(atNum);
+        bindSecondsField(atNum, atSb);
         final SeekBar volSb = slider(c2, T("សម្លេងបទបញ្ចូល៖ %d%%"), 150, 100);
         syncBox[0] = new Runnable() {
             @Override public void run() {
-                double[] g = new double[8]; java.util.Arrays.fill(g, 1);
-                g[1] = volSb.getProgress() / 100.0;
-                lp.trackGain = g;
-                double[] d = new double[8];
-                d[1] = atSb.getProgress() / 10.0;
-                lp.trackDelaySec = d;
+                lp.trackGain[1] = volSb.getProgress() / 100.0;
+                lp.insertAtSec = atSb.getProgress() / 10.0;
             }
         };
         final CheckBox fadeIns = toggle(T("Fade in/out បទបញ្ចូល"), true);
         c2.addView(fadeIns);
+        lp.insertFadeSec = 0.1;
+        fadeIns.setOnCheckedChangeListener(
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(
+                    android.widget.CompoundButton b, boolean checked) {
+                lp.insertFadeSec = checked ? 0.1 : 0;
+            }
+        });
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "insert");
@@ -2980,12 +5187,13 @@ public class MainActivity extends Activity {
                 final String out = outName(nameF, "insert", extFor(format));
                 runJob(T("Insert បញ្ចូល"), new Job() {
                     @Override public List<File> run() throws Exception {
-                        AudioEngine.Pcm ins = AudioEngine.gain(decodeSlot(1), vol);
+                        // Soft-limit the boosted insert like preview,
+                        // never flat-top it before splicing.
+                        AudioEngine.Pcm ins = AudioEngine.gainSoftLimit(decodeSlot(1), vol);
                         if (fade) ins = AudioEngine.fade(ins, 0.1, 0.1);
                         AudioEngine.Pcm result = AudioEngine.insert(decodeSlot(0), ins, at);
                         File f = new File(outputsDir(), out);
-                        writeFormat(result, f, format);
-                        return one(f);
+                        return one(writeFormat(result, f, format));
                     }
                 });
             }
@@ -3018,16 +5226,50 @@ public class MainActivity extends Activity {
         col.addView(liveCard);
         syncBox[0] = new Runnable() {
             @Override public void run() {
-                double[] g = new double[8]; java.util.Arrays.fill(g, 1);
-                for (int i = 0; i < 4; i++)
-                    g[i] = mutes[i].isChecked() ? 0
-                            : vols[i].getProgress() / 100.0;
-                lp.trackGain = g;
+                for (int i = 0; i < 4; i++) {
+                    lp.trackMuted[i] = mutes[i].isChecked();
+                    lp.trackGain[i] = vols[i].getProgress() / 100.0;
+                }
             }
         };
+        for (int i = 0; i < 4; i++) {
+            mutes[i].setOnCheckedChangeListener(
+                    new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(
+                        android.widget.CompoundButton b, boolean checked) {
+                    if (restoringState) return;
+                    syncBox[0].run();
+                    // Muted tracks are excluded from preview
+                    // duration (live) and format (as export): if
+                    // this mute change alters the best format of
+                    // the active tracks, reload in that format.
+                    if (live != null && liveParams == lp) {
+                        int bestRate = 0, bestCh = 1;
+                        for (int sl = 0; sl < 4; sl++) {
+                            if (fileAt(sl) == null || mutes[sl].isChecked()) {
+                                continue;
+                            }
+                            int r = probeRate(fileAt(sl));
+                            if (r > bestRate) bestRate = r;
+                            if (probeCh(fileAt(sl)) >= 2) {
+                                bestCh = 2;
+                            }
+                        }
+                        if (bestRate > 0
+                                && (Math.min(48000, bestRate)
+                                        != live.sampleRate()
+                                    || bestCh != live.channelCount())) {
+                            reloadLive(new int[]{0, 1, 2, 3}, lp,
+                                    liveSyncRun);
+                        }
+                    }
+                }
+            });
+        }
         LinearLayout c2 = card(T("បន្ថែម"));
-        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីលាយ"), true);
+        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីលាយ"), false);
         c2.addView(normalize);
+        wireNormalize(normalize, lp);
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "multitrack");
@@ -3044,19 +5286,25 @@ public class MainActivity extends Activity {
                 if (slots.size() < 2) { toast(T("ជ្រើសយ៉ាងតិច ២ បទ (មិន Mute) សិន")); return; }
                 final boolean norm = normalize.isChecked();
                 final String out = outName(nameF, "multitrack", extFor(format));
+                final List<Uri> chosenUris = new ArrayList<Uri>();
+                for (int sl : slots) chosenUris.add(fileAt(sl));
                 runJob("Multi-track Edit", new Job() {
                     @Override public List<File> run() throws Exception {
+                        final int[] multiFmt =
+                                probedBestFormat(chosenUris, false);
                         AudioEngine.Pcm[] tracks = new AudioEngine.Pcm[slots.size()];
                         double[] vs = new double[slots.size()];
                         for (int i = 0; i < slots.size(); i++) {
-                            tracks[i] = decodeSlot(slots.get(i));
+                            AudioEngine.Pcm decoded = decodeSlot(slots.get(i));
+                            tracks[i] = multiFmt == null ? decoded
+                                    : AudioEngine.resample(decoded,
+                                            multiFmt[0], multiFmt[1]);
                             vs[i] = volumes.get(i);
                         }
                         AudioEngine.Pcm result = AudioEngine.mixMany(tracks, vs);
                         if (norm) result = AudioEngine.normalize(result, 0.95);
                         File f = new File(outputsDir(), out);
-                        writeFormat(result, f, format);
-                        return one(f);
+                        return one(writeFormat(result, f, format));
                     }
                 });
             }
@@ -3066,6 +5314,7 @@ public class MainActivity extends Activity {
     // ---- 7) Volume Booster screen ----
     private void buildVolumeScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
+        lp.normalizeBeforeGain = true; // as export: normalize, then boost
         final Runnable[] syncBox = new Runnable[1];
         final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
@@ -3078,27 +5327,31 @@ public class MainActivity extends Activity {
         col.addView(c1);
 
         LinearLayout c2 = card(T("២. កម្រិតសម្លេង"));
-        final SeekBar gainSb = slider(c2, T("បង្កើនដល់៖ %d%%"), 200, 50);
+        final SeekBar gainSb = slider(c2, T("បង្កើនដល់៖ %d%%"), 300, 100);
         syncBox[0] = new Runnable() {
             @Override public void run() {
-                lp.gainFactor = (100 + gainSb.getProgress()) / 100.0;
+                lp.gainFactor = gainSb.getProgress() / 100.0;
             }
         };
-        // slider shows 0..200; display is offset in save (100 + progress)
         final CheckBox normalize = toggle(T("Normalize សិន មុនបង្កើន (សម្លេងស្មើ)"), false);
         c2.addView(normalize);
+        wireNormalize(normalize, lp);
         infoText = mutedLabel(T("ចុច \"វិភាគកម្រិតសម្លេង\" ដើម្បីមើល Peak មុន/ក្រោយ។"));
         c2.addView(infoText);
-        c2.addView(actionButton(T("វិភាគកម្រិតសម្លេង"), T("វិភាគកម្រិតសម្លេង"),
+        c2.addView(registerBusyView(actionButton(T("វិភាគកម្រិតសម្លេង"), T("វិភាគកម្រិតសម្លេង"),
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
+                if (!acquireJob()) return;
+                final String opAtStart = currentOp;
                 final ProgressDialog pd = showProgress("");
-                new Thread(new Runnable() {
+                safeHeavy(new Runnable() {
                     @Override public void run() {
                         String msg;
                         try {
-                            AudioEngine.Pcm pcm = decodeSlot(0);
+                            AudioEngine.Pcm pcm = (live != null
+                                    && liveParams == lp)
+                                    ? live.trackPcm(0) : decodeSlot(0);
                             int peak = AudioEngine.peak(pcm);
                             double pct = peak * 100.0 / 32768.0;
                             msg = String.format(Locale.US,
@@ -3111,31 +5364,32 @@ public class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
                                 dismissProgress(pd);
+                                releaseJob();
+                                if (!opAtStart.equals(currentOp)) return;
                                 if (infoText != null) infoText.setText(m);
                                 toast(T("វិភាគរួច"));
                             }
                         });
                     }
-                }).start();
+                });
             }
-        }));
+        })));
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "volume");
         col.addView(saveFormatButtons(new FormatAction() {
             @Override public void start(final String format) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
-                final double factor = (100 + gainSb.getProgress()) / 100.0;
+                final double factor = gainSb.getProgress() / 100.0;
                 final boolean norm = normalize.isChecked();
                 final String out = outName(nameF, "volume", extFor(format));
                 runJob("Volume Booster", new Job() {
                     @Override public List<File> run() throws Exception {
                         AudioEngine.Pcm pcm = decodeSlot(0);
                         if (norm) pcm = AudioEngine.normalize(pcm, 0.95);
-                        pcm = AudioEngine.gain(pcm, factor);
+                        pcm = AudioEngine.gainSoftLimit(pcm, factor);
                         File f = new File(outputsDir(), out);
-                        writeFormat(pcm, f, format);
-                        return one(f);
+                        return one(writeFormat(pcm, f, format));
                     }
                 });
             }
@@ -3145,6 +5399,7 @@ public class MainActivity extends Activity {
     // ---- 8) Video to MP3 screen ----
     private void buildV2Mp3Screen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
+        lp.softLimitOn = false;
         final Runnable[] syncBox = new Runnable[1];
         final Runnable liveSyncRun = new Runnable() {
             @Override public void run() {
@@ -3155,16 +5410,28 @@ public class MainActivity extends Activity {
         c1.addView(fileSlotRow(0, T("វីដេអូ"), "video/*", T("ជ្រើសវីដេអូ")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         if (fileAt(0) != null) {
-            c1.addView(mutedLabel(videoInfo(fileAt(0))));
+            TextView info = mutedLabel("");
+            c1.addView(info);
+            loadVideoInfoAsync(fileAt(0), info);
         }
         col.addView(c1);
 
-        final double dur = fileAt(0) == null ? 60 : Math.max(1,
-                AudioEngine.probeDurationSec(this, fileAt(0)));
+        final double dur = sliderDurationSec(fileAt(0));
         LinearLayout c2 = card(T("២. ផ្នែកដែលយកសម្លេង (ទុកពេញ = ទាំងអស់)"));
-        final SeekBar startSb = slider(c2, T("ចាប់ផ្តើម៖ %d (x0.1 វិនាទី)"), (int) (dur * 10), 0);
+        final SeekBar startSb = slider(c2, T("ចាប់ផ្តើម៖ %d (x0.1 វិនាទី)"),
+                sliderSteps(dur), 0);
         final SeekBar endSb = slider(c2, T("បញ្ចប់៖ %d (x0.1 វិនាទី)"),
-                (int) (dur * 10), (int) (dur * 10));
+                sliderSteps(dur), sliderSteps(dur));
+        LinearLayout nums = new LinearLayout(this);
+        nums.setOrientation(LinearLayout.HORIZONTAL);
+        final EditText startNum = numberField("0");
+        final EditText endNum = numberField(
+                String.format(Locale.US, "%.1f", dur));
+        nums.addView(startNum, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        nums.addView(endNum, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        c2.addView(nums);
+        bindSecondsField(startNum, startSb);
+        bindSecondsField(endNum, endSb);
         final CheckBox normalize = toggle(T("Normalize សម្លេងដែលដកបាន"), false);
         syncBox[0] = new Runnable() {
             @Override public void run() {
@@ -3173,6 +5440,7 @@ public class MainActivity extends Activity {
             }
         };
         c2.addView(normalize);
+        wireNormalize(normalize, lp);
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "audio-from-video");
@@ -3186,33 +5454,154 @@ public class MainActivity extends Activity {
                 final String out = outName(nameF, "audio-from-video", extFor(format));
                 runJob("Video to MP3", new Job() {
                     @Override public List<File> run() throws Exception {
-                        AudioEngine.Pcm pcm = AudioEngine.trim(decodeSlot(0), start, end);
+                        AudioEngine.Pcm pcm =
+                                decodeRangeSlot(0, start, end);
                         if (pcm.data.length == 0) throw new Exception(T("ផ្នែកដែលជ្រើសទទេ។"));
                         if (norm) pcm = AudioEngine.normalize(pcm, 0.95);
                         File f = new File(outputsDir(), out);
-                        writeFormat(pcm, f, format);
-                        return one(f);
+                        return one(writeFormat(pcm, f, format));
                     }
                 });
             }
         }));
     }
 
-    private String videoInfo(Uri uri) {
-        MediaMetadataRetriever r = new MediaMetadataRetriever();
-        try {
-            r.setDataSource(this, uri);
-            String d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-            String w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
-            String h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
-            double sec = d == null ? -1 : Long.parseLong(d) / 1000.0;
-            return T("ព័ត៌មានវីដេអូ៖ រយៈពេល ") + fmtSec(sec)
-                    + (w != null && h != null ? T("  •  ទំហំ ") + w + "x" + h : "");
-        } catch (Exception e) {
-            return T("ព័ត៌មានវីដេអូ៖ អានមិនបាន");
-        } finally {
-            try { r.release(); } catch (Exception ignored) { }
-        }
+    /** Retriever off the UI thread; label filled when ready. */
+    private void loadVideoInfoAsync(final Uri uri,
+            final TextView label) {
+        final String opAtStart = currentOp;
+        safeIo(new Runnable() {
+            @Override public void run() {
+                String text;
+                MediaMetadataRetriever r = new MediaMetadataRetriever();
+                try {
+                    r.setDataSource(MainActivity.this, uri);
+                    String d = r.extractMetadata(
+                            MediaMetadataRetriever.METADATA_KEY_DURATION);
+                    String w = r.extractMetadata(
+                            MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                    String h = r.extractMetadata(
+                            MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                    double sec = d == null ? -1
+                            : Long.parseLong(d) / 1000.0;
+                    text = T("ព័ត៌មានវីដេអូ៖ រយៈពេល ") + fmtSec(sec)
+                            + (w != null && h != null
+                                    ? T("  •  ទំហំ ") + w + "x" + h : "");
+                } catch (Exception e) {
+                    text = T("ព័ត៌មានវីដេអូ៖ អានមិនបាន");
+                } finally {
+                    try { r.release(); } catch (Exception ignored) { }
+                }
+                final String done = text;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (opAtStart == null
+                                ? currentOp != null
+                                : !opAtStart.equals(currentOp)) return;
+                        label.setText(done);
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Photo preview: bounds + downsampled decode off the UI
+     * thread (a 50 MP photo never decodes full-size), EXIF
+     * orientation incl. mirroring honoured, GIF labelled as
+     * first-frame only. Generation token drops stale loads.
+     */
+    private void loadImagePreviewAsync(final Uri uri,
+            final ImageView iv, final TextView note) {
+        final int gen = imageGeneration.incrementAndGet();
+        final String opAtStart = currentOp;
+        safeIo(new Runnable() {
+            @Override public void run() {
+                Bitmap bmp = null;
+                boolean gif = false;
+                try {
+                    String mime = getContentResolver().getType(uri);
+                    gif = FileLogic.isGif(mime, uri.toString());
+                    BitmapFactory.Options bounds =
+                            new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    InputStream in = getContentResolver()
+                            .openInputStream(uri);
+                    if (in != null) {
+                        BitmapFactory.decodeStream(in, null, bounds);
+                        in.close();
+                    }
+                    if (bounds.outMimeType != null) {
+                        gif = gif || FileLogic.isGif(
+                                bounds.outMimeType, null);
+                    }
+                    if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                        BitmapFactory.Options opts =
+                                new BitmapFactory.Options();
+                        opts.inSampleSize = FileLogic.sampleSizeFor(
+                                bounds.outWidth, bounds.outHeight, 720);
+                        opts.inPreferredConfig =
+                                Bitmap.Config.ARGB_8888;
+                        in = getContentResolver().openInputStream(uri);
+                        if (in != null) {
+                            bmp = BitmapFactory.decodeStream(
+                                    in, null, opts);
+                            in.close();
+                        }
+                    }
+                    if (bmp != null) {
+                        in = getContentResolver().openInputStream(uri);
+                        if (in != null) {
+                            try {
+                                ExifInterface exif = new ExifInterface(in);
+                                int orientation = exif.getAttributeInt(
+                                        ExifInterface.TAG_ORIENTATION,
+                                        ExifInterface.ORIENTATION_NORMAL);
+                                int[] tr = FileLogic
+                                        .exifTransform(orientation);
+                                if (tr[0] != 0 || tr[1] != 0) {
+                                    Matrix m = new Matrix();
+                                    m.postRotate(tr[0]);
+                                    if (tr[1] == 1) m.postScale(-1f, 1f);
+                                    Bitmap rotated = Bitmap.createBitmap(
+                                            bmp, 0, 0, bmp.getWidth(),
+                                            bmp.getHeight(), m, true);
+                                    if (rotated != bmp) {
+                                        bmp.recycle();
+                                        bmp = rotated;
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                            } finally {
+                                in.close();
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                final Bitmap done = bmp;
+                final boolean isGif = gif;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (gen != imageGeneration.get()
+                                || isFinishing() || isDestroyed()
+                                || (opAtStart == null
+                                        ? currentOp != null
+                                        : !opAtStart.equals(currentOp))) {
+                            if (done != null) done.recycle();
+                            return;
+                        }
+                        if (done != null) iv.setImageBitmap(done);
+                        if (note != null) {
+                            note.setText(isGif
+                                    ? T("GIF: ប្រើរូបដំបូងតែប៉ុណ្ណោះ")
+                                    : "");
+                        }
+                    }
+                });
+            }
+        });
     }
 
     // ---- 9) MP3 to Video screen ----
@@ -3220,16 +5609,19 @@ public class MainActivity extends Activity {
         LinearLayout c1 = card(T("១. សម្លេង និងរូបភាព"));
         c1.addView(fileSlotRow(0, T("សម្លេង"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
         final LiveDsp.Params lp = new LiveDsp.Params();
+        lp.softLimitOn = false;
         c1.addView(liveRow(new int[]{0}, lp, null));
         c1.addView(fileSlotRow(1, T("រូបភាព"), "image/*", T("ជ្រើសរូបភាព")));
         if (fileAt(1) != null) {
             ImageView iv = new ImageView(this);
-            iv.setImageURI(fileAt(1));
             iv.setAdjustViewBounds(true);
             iv.setMaxHeight(dp(220));
             iv.setLayoutParams(new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(220)));
             c1.addView(iv);
+            TextView note = mutedLabel("");
+            c1.addView(note);
+            loadImagePreviewAsync(fileAt(1), iv, note);
         }
         col.addView(c1);
 
@@ -3243,7 +5635,7 @@ public class MainActivity extends Activity {
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "video");
-        col.addView(saveButton(T("បង្កើតវីដេអូ MP4"), new View.OnClickListener() {
+        col.addView(registerBusyView(saveButton(T("បង្កើតវីដេអូ MP4"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសសម្លេងសិន")); return; }
                 if (fileAt(1) == null) { toast(T("ជ្រើសរូបភាពសិន")); return; }
@@ -3254,13 +5646,22 @@ public class MainActivity extends Activity {
                 final Uri image = fileAt(1);
                 runJob("MP3 to Video", new Job() {
                     @Override public List<File> run() throws Exception {
-                        File f = new File(outputsDir(), out);
-                        VideoMaker.makeMp4(MainActivity.this, audio, image, f, wh[0], wh[1]);
-                        return one(f);
+                        File temp = File.createTempFile(".tmp-", ".mp4",
+                                outputsDir());
+                        try {
+                            VideoMaker.makeMp4(MainActivity.this, audio,
+                                    image, temp, wh[0], wh[1]);
+                            return one(OutputNames.moveUnique(temp,
+                                    new File(outputsDir(), out)));
+                        } catch (Throwable t) {
+                            try { temp.delete(); } catch (Throwable ignored) { }
+                            if (t instanceof Exception) throw (Exception) t;
+                            throw new Exception(String.valueOf(t.getMessage()));
+                        }
                     }
                 });
             }
-        }));
+        })));
     }
 
     // ---- 10) Noise Remover screen ----
@@ -3273,6 +5674,9 @@ public class MainActivity extends Activity {
             }
         };
         lp.noiseOn = true;
+        lp.softLimitOn = false; // export noiseClean does not soft-limit
+        lp.normalizeMaxGain = 10.0; // capped; LivePreview tightens
+                                    // to +6 dB for quiet hiss
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
         c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
@@ -3283,8 +5687,9 @@ public class MainActivity extends Activity {
                 T("ស្រាល"),
                 T("មធ្យម"),
                 T("ខ្លាំង")}, 1);
-        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីសម្អាត"), true);
+        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីសម្អាត"), false);
         c2.addView(normalize);
+        wireNormalize(normalize, lp);
         syncBox[0] = new Runnable() {
             @Override public void run() {
                 double[] levels = {0.25, 0.5, 0.85};
@@ -3292,6 +5697,17 @@ public class MainActivity extends Activity {
                         Math.max(0, strength.getCheckedRadioButtonId() - 1))];
             }
         };
+        strength.setOnCheckedChangeListener(
+                new RadioGroup.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(RadioGroup g, int id) {
+                if (restoringState) return;
+                double[] levels = {0.25, 0.5, 0.85};
+                double lv = levels[Math.min(2, Math.max(0, id - 1))];
+                lp.noiseStrength = lv;
+                if (live != null && liveParams == lp)
+                    live.recomputeNoiseThreshold(lv);
+            }
+        });
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "noise-clean");
@@ -3304,11 +5720,14 @@ public class MainActivity extends Activity {
                 final String out = outName(nameF, "noise-clean", extFor(format));
                 runJob("Noise Remover", new Job() {
                     @Override public List<File> run() throws Exception {
-                        AudioEngine.Pcm pcm = AudioEngine.noiseClean(decodeSlot(0), s);
-                        if (norm) pcm = AudioEngine.normalize(pcm, 0.95);
+                        // Normalize measured post-gate with capped
+                        // boost, so quiet hiss is not re-amplified.
+                        AudioEngine.Pcm pcm = norm
+                                ? AudioEngine.noiseCleanNormalize(
+                                        decodeSlot(0), s, 0.95)
+                                : AudioEngine.noiseClean(decodeSlot(0), s);
                         File f = new File(outputsDir(), out);
-                        writeFormat(pcm, f, format);
-                        return one(f);
+                        return one(writeFormat(pcm, f, format));
                     }
                 });
             }
@@ -3351,13 +5770,25 @@ public class MainActivity extends Activity {
         LinearLayout c2 = card(T("២. កែប្រេកង់ (-12 ដល់ +12 dB)"));
         final String[] bands = {T("60 Hz បាសជ្រៅ"), T("230 Hz បាស"), T("910 Hz កណ្តាល"),
                 T("3.6 kHz ច្បាស់"), T("14 kHz ខ្ពស់")};
+        final double[] bandFreqs = {60, 230, 910, 3600, 14000};
+        // Bands at/above Nyquist for this file are disabled and
+        // labelled "—" instead of silently boosting a lower
+        // frequency; export/preview skip them the same way.
+        final int srcRate = fileAt(0) == null ? -1 : probeRate(fileAt(0));
+        final boolean[] bandEnabled = new boolean[5];
         final SeekBar[] eq = new SeekBar[5];
-        for (int i = 0; i < 5; i++) eq[i] = eqSlider(c2, bands[i]);
+        for (int i = 0; i < 5; i++) {
+            bandEnabled[i] = srcRate <= 0 || bandFreqs[i] < srcRate / 2.0;
+            eq[i] = eqSlider(c2, bandEnabled[i]
+                    ? bands[i] : bands[i] + " —");
+            eq[i].setEnabled(bandEnabled[i]);
+            if (!bandEnabled[i]) eq[i].setAlpha(0.4f);
+        }
         syncBox[0] = new Runnable() {
             @Override public void run() {
-                double[] g = new double[5];
-                for (int i = 0; i < 5; i++) g[i] = eq[i].getProgress() - 12;
-                lp.eqDb = g;
+                for (int i = 0; i < 5; i++)
+                    lp.eqDb[i] = bandEnabled[i]
+                            ? eq[i].getProgress() - 12 : 0;
             }
         };
         final int[][] presets = {
@@ -3373,14 +5804,19 @@ public class MainActivity extends Activity {
             final int idx = i;
             prow.addView(smallBtn(presetNames[i], T("ដាក់ Preset ") + presetNames[i],
                     new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    for (int b = 0; b < 5; b++) eq[b].setProgress(presets[idx][b] + 12);
+                public void onClick(View v) {
+                    for (int b = 0; b < 5; b++) {
+                        if (bandEnabled[b]) {
+                            eq[b].setProgress(presets[idx][b] + 12);
+                        }
+                    }
                 }
             }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         c2.addView(prow);
-        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីកែ (កុំឱ្យសម្លេងបែក)"), true);
+        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីកែ (កុំឱ្យសម្លេងបែក)"), false);
         c2.addView(normalize);
+        wireNormalize(normalize, lp);
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "equalizer");
@@ -3388,7 +5824,10 @@ public class MainActivity extends Activity {
             @Override public void start(final String format) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
                 final double[] gains = new double[5];
-                for (int i = 0; i < 5; i++) gains[i] = eq[i].getProgress() - 12;
+                for (int i = 0; i < 5; i++) {
+                    gains[i] = bandEnabled[i]
+                            ? eq[i].getProgress() - 12 : 0;
+                }
                 final boolean norm = normalize.isChecked();
                 final String out = outName(nameF, "equalizer", extFor(format));
                 runJob("Equalizer", new Job() {
@@ -3396,8 +5835,7 @@ public class MainActivity extends Activity {
                         AudioEngine.Pcm pcm = AudioEngine.equalizer(decodeSlot(0), gains);
                         if (norm) pcm = AudioEngine.normalize(pcm, 0.95);
                         File f = new File(outputsDir(), out);
-                        writeFormat(pcm, f, format);
-                        return one(f);
+                        return one(writeFormat(pcm, f, format));
                     }
                 });
             }
@@ -3405,19 +5843,220 @@ public class MainActivity extends Activity {
     }
 
     // ---- 12) Text to Audio screen ----
+    // One save at a time, serialized: slider re-speak and preview
+    // never hijack the utterance listener mid-save, long text is
+    // chunked under the engine limit, and onPause never orphans
+    // a synthesis (ttsSaving guards every stop).
+    private static final class TtsSave {
+        String format;
+        File out;
+        String opAtStart;
+        final List<File> parts = new ArrayList<File>();
+        int expected;
+        int done;
+        boolean finished;
+    }
+    private TtsSave ttsSave;
+    private final Handler ttsHandler = new Handler(Looper.getMainLooper());
+    private Runnable ttsTimeout;
+
     private void initTts() {
         if (tts != null) return;
         ttsReady = false;
         tts = new TextToSpeech(this, new TextToSpeech.OnInitListener() {
             @Override public void onInit(int status) {
                 ttsReady = status == TextToSpeech.SUCCESS;
-                if (ttsStatus != null) {
+                if (ttsReady && tts != null) {
+                    tts.setOnUtteranceProgressListener(
+                            new UtteranceProgressListener() {
+                        @Override public void onStart(String id) { }
+                        @Override public void onDone(String id) {
+                            onTtsUtteranceDone(id, true);
+                        }
+                        @Override public void onError(String id) {
+                            onTtsUtteranceDone(id, false);
+                        }
+                        @Override public void onError(String id,
+                                int errorCode) {
+                            onTtsUtteranceDone(id, false);
+                        }
+                    });
+                }
+                if (ttsStatus != null && OP_TTS.equals(currentOp)) {
                     ttsStatus.setText(ttsReady
                             ? T("ម៉ាស៊ីនអានអត្ថបទ (TTS) រួចរាល់")
                             : T("ទូរស័ព្ទនេះគ្មានម៉ាស៊ីនអានអត្ថបទ (TTS) ទេ — សូមដំឡើង Google Text-to-Speech ពី Play Store។"));
                 }
             }
         });
+    }
+
+    /** Failed init is retryable, not a dead screen. */
+    private void retryTts() {
+        if (ttsSaving) return;
+        if (tts != null) {
+            try { tts.shutdown(); } catch (Exception ignored) { }
+            tts = null;
+        }
+        ttsReady = false;
+        initTts();
+        if (ttsStatus != null) {
+            ttsStatus.setText(T("កំពុងរៀបចំម៉ាស៊ីនអានអត្ថបទ…"));
+        }
+    }
+
+    private int ttsChunkLimit() {
+        int limit = 3500;
+        try {
+            limit = Math.min(limit,
+                    TextToSpeech.getMaxSpeechInputLength());
+        } catch (Exception ignored) { }
+        return Math.max(200, limit);
+    }
+
+    private void speakTts(String text) {
+        if (tts == null || !ttsReady || ttsSaving) return;
+        stopPlayer();
+        requestAudioFocus();
+        List<String> chunks = FileLogic.chunkText(text, ttsChunkLimit());
+        for (int i = 0; i < chunks.size(); i++) {
+            tts.speak(chunks.get(i),
+                    i == 0 ? TextToSpeech.QUEUE_FLUSH
+                            : TextToSpeech.QUEUE_ADD,
+                    null, "tts-preview-" + i);
+        }
+    }
+
+    private void onTtsUtteranceDone(final String id, boolean ok) {
+        if (id == null || !id.startsWith("tts-save-")) {
+            if (id != null && id.startsWith("tts-preview-")) {
+                // Focus released by stop/completion paths.
+            }
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                TtsSave save = ttsSave;
+                if (save == null || save.finished) return;
+                if (!ok) {
+                    finishTtsSave(save, T("បង្កើតឯកសារសម្លេងមិនបានទេ — សាកអត្ថបទខ្លីជាង ឬភាសាផ្សេង។"));
+                    return;
+                }
+                save.done++;
+                armTtsTimeout(save);
+                if (save.done >= save.expected) {
+                    convertTtsSave(save);
+                }
+            }
+        });
+    }
+
+    private void armTtsTimeout(final TtsSave save) {
+        if (ttsTimeout != null) ttsHandler.removeCallbacks(ttsTimeout);
+        ttsTimeout = new Runnable() {
+            @Override public void run() {
+                if (ttsSave == save && !save.finished) {
+                    if (tts != null) {
+                        try { tts.stop(); } catch (Exception ignored) { }
+                    }
+                    finishTtsSave(save, T("បង្កើតឯកសារសម្លេងមិនបានទេ — សាកអត្ថបទខ្លីជាង ឬភាសាផ្សេង។"));
+                }
+            }
+        };
+        ttsHandler.postDelayed(ttsTimeout, 90000);
+    }
+
+    /** Join chunk WAVs and write the chosen format off-UI. */
+    private void convertTtsSave(final TtsSave save) {
+        safeHeavy(new Runnable() {
+            @Override public void run() {
+                String err = null;
+                File actual = save.out;
+                try {
+                    if (save.parts.size() == 1
+                            && !"mp3".equals(save.format)) {
+                        actual = OutputNames.moveUnique(
+                                save.parts.get(0), save.out);
+                    } else {
+                        AudioEngine.Pcm[] pcms =
+                                new AudioEngine.Pcm[save.parts.size()];
+                        for (int i = 0; i < pcms.length; i++) {
+                            pcms[i] = AudioEngine.decode(
+                                    MainActivity.this,
+                                    Uri.fromFile(save.parts.get(i)));
+                        }
+                        AudioEngine.Pcm joined =
+                                AudioEngine.concatMany(pcms, 0);
+                        actual = writeFormat(joined, save.out,
+                                save.format);
+                    }
+                    copyToMediaStore(actual);
+                } catch (Throwable t) {
+                    err = t.getMessage();
+                } finally {
+                    for (File part : save.parts) {
+                        try { part.delete(); } catch (Exception ignored) { }
+                    }
+                }
+                final File doneFile = actual;
+                final String e2 = err;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (e2 != null) {
+                            finishTtsSave(save, e2);
+                            return;
+                        }
+                        save.finished = true;
+                        ttsSave = null;
+                        ttsSaving = false;
+                        if (ttsTimeout != null) {
+                            ttsHandler.removeCallbacks(ttsTimeout);
+                        }
+                        releaseJob();
+                        int action = FileLogic.jobCompletion(
+                                save.opAtStart != null
+                                        && save.opAtStart.equals(currentOp),
+                                isFinishing() || isDestroyed());
+                        if (action == FileLogic.JOB_SILENT) return;
+                        if (action == FileLogic.JOB_TOAST) {
+                            toast(T("រក្សាទុកហើយ៖ ")
+                                    + doneFile.getName());
+                            if (outputsView.getVisibility()
+                                    == View.VISIBLE) {
+                                refreshOutputs();
+                            }
+                            return;
+                        }
+                        // Result plays immediately on this screen.
+                        playPreview(SimpleFileProvider
+                                .uriFor(doneFile), 0);
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle(T("ជោគជ័យ"))
+                                .setMessage(T("រួចហើយ! ឯកសារនៅក្នុង Outputs៖\n• ") + doneFile.getName())
+                                .setPositiveButton(T("មើល Outputs"), new android.content.DialogInterface.OnClickListener() {
+                                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                                        busy(T("បើក Outputs ឯកសារ")); showOutputs();
+                                    }
+                                })
+                                .setNegativeButton(T("នៅផ្ទាំងនេះ"), null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void finishTtsSave(TtsSave save, String error) {
+        if (save.finished) return;
+        save.finished = true;
+        for (File part : save.parts) {
+            try { part.delete(); } catch (Exception ignored) { }
+        }
+        if (ttsSave == save) ttsSave = null;
+        ttsSaving = false;
+        if (ttsTimeout != null) ttsHandler.removeCallbacks(ttsTimeout);
+        releaseJob();
+        if (!isFinishing() && !isDestroyed()) toast(error);
     }
 
     private String[] languageOptions() {
@@ -3442,9 +6081,33 @@ public class MainActivity extends Activity {
             toast(T("ទូរស័ព្ទនេះគ្មានសម្លេងអានភាសានេះទេ — សាកភាសាអង់គ្លេស ឬដំឡើងសម្លេងក្នុង Settings > Text-to-Speech។"));
             return false;
         }
-        tts.setPitch(pitch.getProgress() / 100f);
-        tts.setSpeechRate(speed.getProgress() / 100f);
+        // Truthful 25-200%: slider progress maps via FileLogic.
+        tts.setPitch(FileLogic.ttsPercent(pitch.getProgress()) / 100f);
+        tts.setSpeechRate(FileLogic.ttsPercent(speed.getProgress()) / 100f);
         return true;
+    }
+
+    /** Pitch/speed slider: progress 0-175 = 25-200%, label true. */
+    private SeekBar ttsSlider(LinearLayout parent, final String fmt) {
+        controlCount++;
+        final TextView lab = label(String.format(Locale.US, fmt, 100));
+        parent.addView(lab);
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(FileLogic.TTS_MAX_PERCENT - FileLogic.TTS_MIN_PERCENT);
+        sb.setProgress(FileLogic.ttsProgress(100));
+        sb.setTag(new Object[]{lab, fmt});
+        sb.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p,
+                    boolean fromUser) {
+                lab.setText(String.format(Locale.US, fmt,
+                        FileLogic.ttsPercent(p)));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        parent.addView(sb);
+        return sb;
     }
 
     private void buildTtsScreen(LinearLayout col) {
@@ -3461,34 +6124,37 @@ public class MainActivity extends Activity {
         ttsStatus = mutedLabel(ttsReady ? T("ម៉ាស៊ីនអានអត្ថបទ (TTS) រួចរាល់")
                 : T("កំពុងរៀបចំម៉ាស៊ីនអានអត្ថបទ…"));
         c1.addView(ttsStatus);
+        if (!ttsReady) {
+            c1.addView(smallBtn(T("សាកម្តងទៀត"), T("សាកម្តងទៀត"),
+                    new View.OnClickListener() {
+                @Override public void onClick(View v) { retryTts(); }
+            }));
+        }
         col.addView(c1);
 
         LinearLayout c2 = card(T("២. ភាសា និងសម្លេង"));
         final RadioGroup lang = radioChoice(c2, languageOptions(), Strings.lang);
-        final SeekBar pitch = slider(c2, T("កម្ពស់សម្លេង Pitch៖ %d%%"), 200, 100);
-        final SeekBar speed = slider(c2, T("ល្បឿនអាន Speed៖ %d%%"), 200, 100);
-        // Re-speak instantly when pitch/speed slider is released.
+        final SeekBar pitch = ttsSlider(c2, T("កម្ពស់សម្លេង Pitch៖ %d%%"));
+        final SeekBar speed = ttsSlider(c2, T("ល្បឿនអាន Speed៖ %d%%"));
+        // Re-speak instantly on release, but never during a save
+        // (that corrupted the synthesis before).
         SeekBar.OnSeekBarChangeListener ttsLive =
                 new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int pr,
                                                   boolean fromUser) {
-                // Update the slider label (previous sibling).
                 try {
-                    LinearLayout par = (LinearLayout) sb.getParent();
-                    int idx = par.indexOfChild(sb);
-                    TextView lab = (TextView) par.getChildAt(idx - 1);
-                    String fmt = sb == pitch
-                            ? T("កម្ពស់សម្លេង Pitch៖ %d%%")
-                            : T("ល្បឿនអាន Speed៖ %d%%");
-                    lab.setText(String.format(Locale.US, fmt, pr));
+                    Object[] tag = (Object[]) sb.getTag();
+                    ((TextView) tag[0]).setText(String.format(
+                            Locale.US, (String) tag[1],
+                            FileLogic.ttsPercent(pr)));
                 } catch (Exception ignored) { }
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { }
             @Override public void onStopTrackingTouch(SeekBar sb) {
+                if (ttsSaving || restoringState) return;
                 String t = text.getText().toString().trim();
                 if (!t.isEmpty() && applyTtsSettings(lang, pitch, speed)) {
-                    tts.speak(t, TextToSpeech.QUEUE_FLUSH, null,
-                            "pou-tts-preview");
+                    speakTts(t);
                 }
             }
         };
@@ -3500,15 +6166,17 @@ public class MainActivity extends Activity {
         btns.setOrientation(LinearLayout.HORIZONTAL);
         btns.addView(actionButton(T("ស្តាប់សាក"), T("អានអត្ថបទសាក"), new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (ttsSaving) return;
                 String t = text.getText().toString().trim();
                 if (t.isEmpty()) { toast(T("សរសេរអត្ថបទសិន")); return; }
                 if (!applyTtsSettings(lang, pitch, speed)) return;
-                tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "pou-tts-preview");
+                speakTts(t);
             }
         }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         btns.addView(actionButton(T("|| ឈប់អាន"), T("ឈប់អាន"), new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (tts != null) tts.stop();
+                if (tts != null && !ttsSaving) tts.stop();
+                abandonAudioFocus();
                 toast(T("ឈប់អានហើយ"));
             }
         }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -3517,71 +6185,35 @@ public class MainActivity extends Activity {
         final EditText nameF = outputNameField(col, "text-to-audio");
         col.addView(saveFormatButtons(new FormatAction() {
             @Override public void start(final String format) {
+                if (ttsSaving) return;
                 final String t = text.getText().toString().trim();
                 if (t.isEmpty()) { toast(T("សរសេរអត្ថបទសិន")); return; }
                 if (!applyTtsSettings(lang, pitch, speed)) return;
+                if (!acquireJob()) return;
                 busy(T("Text to Audio បង្កើតឯកសារសម្លេង"));
-                final File out = new File(outputsDir(),
+                stopPlayer();
+                List<String> chunks = FileLogic.chunkText(
+                        t, ttsChunkLimit());
+                TtsSave save = new TtsSave();
+                save.format = format;
+                save.out = new File(outputsDir(),
                         outName(nameF, "text-to-audio", extFor(format)));
-                final File tmpWav = new File(outputsDir(),
-                        "tts-tmp-" + stamp() + ".wav");
-                final ProgressDialog pd = showProgress("");
-                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                    @Override public void onStart(String id) { }
-                    @Override public void onDone(String id) {
-                        // Convert temp WAV to chosen format off-UI.
-                        new Thread(new Runnable() {
-                            @Override public void run() {
-                                String err = null;
-                                try {
-                                    if ("mp3".equals(format)) {
-                                        AudioEngine.Pcm pcm = AudioEngine.decode(
-                                                MainActivity.this,
-                                                android.net.Uri.fromFile(tmpWav));
-                                        Mp3Encoder.encode(pcm, out);
-                                        tmpWav.delete();
-                                    } else if (!tmpWav.renameTo(out)) {
-                                        throw new Exception(T("បង្កើតឯកសារសម្លេងមិនបានទេ — សាកអត្ថបទខ្លីជាង ឬភាសាផ្សេង។"));
-                                    }
-                                } catch (Throwable t) {
-                                    err = t.getMessage();
-                                    tmpWav.delete();
-                                }
-                                final String e2 = err;
-                                runOnUiThread(new Runnable() {
-                            @Override public void run() {
-                                dismissProgress(pd);
-                                if (isFinishing() || isDestroyed()) return;
-                                if (e2 != null) { toast(e2); return; }
-                                copyToMediaStore(out);
-                                new AlertDialog.Builder(MainActivity.this)
-                                        .setTitle(T("ជោគជ័យ"))
-                                        .setMessage(T("រួចហើយ! ឯកសារនៅក្នុង Outputs៖\n• ") + out.getName())
-                                        .setPositiveButton(T("មើល Outputs"), new android.content.DialogInterface.OnClickListener() {
-                                            @Override public void onClick(android.content.DialogInterface d, int w) {
-                                                busy(T("បើក Outputs ឯកសារ")); showOutputs();
-                                            }
-                                        })
-                                        .setNegativeButton(T("នៅផ្ទាំងនេះ"), null)
-                                        .show();
-                            }
-                                });
-                            }
-                        }).start();
+                save.opAtStart = currentOp;
+                save.expected = chunks.size();
+                ttsSave = save;
+                ttsSaving = true;
+                armTtsTimeout(save);
+                for (int i = 0; i < chunks.size(); i++) {
+                    File part = new File(outputsDir(),
+                            "tts-tmp-" + stamp() + "-" + i + ".wav");
+                    save.parts.add(part);
+                    int r = tts.synthesizeToFile(chunks.get(i), null,
+                            part, "tts-save-" + i);
+                    if (r != TextToSpeech.SUCCESS) {
+                        finishTtsSave(save,
+                                T("ចាប់ផ្តើមបង្កើតសម្លេងមិនបានទេ"));
+                        return;
                     }
-                    @Override public void onError(String id) {
-                        runOnUiThread(new Runnable() {
-                            @Override public void run() {
-                                dismissProgress(pd);
-                                toast(T("បង្កើតឯកសារសម្លេងមិនបានទេ — សាកអត្ថបទខ្លីជាង ឬភាសាផ្សេង។"));
-                            }
-                        });
-                    }
-                });
-                int r = tts.synthesizeToFile(t, null, tmpWav, "pou-tts-save");
-                if (r != TextToSpeech.SUCCESS) {
-                    dismissProgress(pd);
-                    toast(T("ចាប់ផ្តើមបង្កើតសម្លេងមិនបានទេ"));
                 }
             }
         }));
@@ -3605,7 +6237,11 @@ public class MainActivity extends Activity {
         }));
         c1.addView(actionButton(T("|| ឈប់ស្តាប់"), T("ឈប់ស្តាប់សម្លេង"), new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (recognizer != null) { try { recognizer.stopListening(); } catch (Exception ignored) { } }
+                if (recognizer != null) {
+                    try { recognizer.stopListening(); }
+                    catch (Exception ignored) { }
+                }
+                sttListening = false;
                 toast(T("ឈប់ស្តាប់ហើយ"));
             }
         }));
@@ -3650,7 +6286,9 @@ public class MainActivity extends Activity {
 
         LinearLayout c3 = card(T("៣. ឯកសារសម្លេង (ចាក់ស្តាប់)"));
         c3.addView(fileSlotRow(0, T("ឯកសារ"), "audio/*", T("ជ្រើសឯកសារសម្លេង")));
-        c3.addView(liveRow(new int[]{0}, new LiveDsp.Params(), null));
+        LiveDsp.Params sttLp = new LiveDsp.Params();
+        sttLp.softLimitOn = false;
+        c3.addView(liveRow(new int[]{0}, sttLp, null));
         col.addView(c3);
 
         final EditText nameF = outputNameField(col, "speech-text");
@@ -3662,9 +6300,19 @@ public class MainActivity extends Activity {
                 runJob(T("Speech to Text រក្សាទុកអត្ថបទ"), new Job() {
                     @Override public List<File> run() throws Exception {
                         File f = new File(outputsDir(), out);
-                        FileOutputStream os = new FileOutputStream(f);
-                        try { os.write(t.getBytes("UTF-8")); } finally { os.close(); }
-                        return one(f);
+                        return one(OutputNames.writeUnique(f,
+                                new OutputNames.Writer() {
+                            @Override public void write(File temp)
+                                    throws Exception {
+                                FileOutputStream os =
+                                        new FileOutputStream(temp);
+                                try {
+                                    os.write(t.getBytes("UTF-8"));
+                                } finally {
+                                    os.close();
+                                }
+                            }
+                        }));
                     }
                 });
             }
@@ -3676,8 +6324,14 @@ public class MainActivity extends Activity {
             toast(T("ទូរស័ព្ទនេះគ្មានសេវាបំប្លែងសម្លេងជាអត្ថបទទេ — សូមដំឡើង/បើក Google voice typing។"));
             return;
         }
-        if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) { } }
+        stopPlayer();
+        if (tts != null && !ttsSaving) {
+            try { tts.stop(); } catch (Exception ignored) { }
+        }
+        stopRecognition();
+        requestAudioFocus();
         recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+        sttListening = true;
         recognizer.setRecognitionListener(new RecognitionListener() {
             @Override public void onReadyForSpeech(Bundle params) {
                 if (sttStatus != null) sttStatus.setText(T("កំពុងស្តាប់… និយាយបានហើយ"));
@@ -3689,20 +6343,34 @@ public class MainActivity extends Activity {
                 if (sttStatus != null) sttStatus.setText(T("កំពុងបំប្លែងជាអត្ថបទ…"));
             }
             @Override public void onError(int error) {
+                sttListening = false;
+                // Specific, short reason per error kind.
                 String msg;
-                if (error == SpeechRecognizer.ERROR_NO_MATCH) msg = T("ស្តាប់មិនច្បាស់ទេ សាកនិយាយម្តងទៀត។");
-                else if (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) msg = T("មិនឮសម្លេងទេ សាកម្តងទៀត។");
-                else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) msg = T("មិនបានអនុញ្ញាតមីក្រូហ្វូនទេ។");
-                else if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT)
-                    msg = T("ត្រូវការអ៊ីនធឺណិតសម្រាប់បំប្លែងសម្លេង។");
-                else if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
-                        || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
-                    msg = T("ភាសានេះមិនគាំទ្រលើទូរស័ព្ទនេះទេ សាកភាសាអង់គ្លេស។");
-                else msg = T("មានបញ្ហា (កូដ ") + error + T(") សាកម្តងទៀត។");
-                if (sttStatus != null) sttStatus.setText(msg);
-                toast(msg);
+                switch (FileLogic.sttErrorKind(error)) {
+                    case FileLogic.STT_PERMISSION:
+                        msg = T("មិនបានអនុញ្ញាតមីក្រូហ្វូនទេ។"); break;
+                    case FileLogic.STT_NETWORK:
+                        msg = T("ត្រូវការអ៊ីនធឺណិតសម្រាប់បំប្លែងសម្លេង។"); break;
+                    case FileLogic.STT_LANGUAGE:
+                        msg = T("ភាសានេះមិនគាំទ្រលើទូរស័ព្ទនេះទេ សាកភាសាអង់គ្លេស។"); break;
+                    case FileLogic.STT_NO_MATCH:
+                        msg = T("ស្តាប់មិនច្បាស់ទេ សាកនិយាយម្តងទៀត។"); break;
+                    case FileLogic.STT_TIMEOUT:
+                        msg = T("មិនឮសម្លេងទេ សាកម្តងទៀត។"); break;
+                    case FileLogic.STT_BUSY:
+                        msg = T("សេវាសម្លេងរវល់ សាកម្តងទៀត។"); break;
+                    case FileLogic.STT_MIC:
+                        msg = T("មីក្រូហ្វូនមានបញ្ហា សាកម្តងទៀត។"); break;
+                    default:
+                        msg = T("មានបញ្ហា (កូដ ") + error + T(") សាកម្តងទៀត។");
+                }
+                if (OP_STT.equals(currentOp)) {
+                    if (sttStatus != null) sttStatus.setText(msg);
+                    toast(msg);
+                }
             }
             @Override public void onResults(Bundle results) {
+                sttListening = false;
                 ArrayList<String> list = results.getStringArrayList(
                         SpeechRecognizer.RESULTS_RECOGNITION);
                 if (list != null && !list.isEmpty() && sttResult != null) {
@@ -3729,10 +6397,12 @@ public class MainActivity extends Activity {
         i.putExtra(RecognizerIntent.EXTRA_LANGUAGE,
                 Strings.locale(langIdx).toLanguageTag());
         i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
         try {
             recognizer.startListening(i);
             busy("");
         } catch (Exception e) {
+            sttListening = false;
             toast(T("ចាប់ផ្តើមស្តាប់មិនបានទេ៖ ") + e.getMessage());
         }
     }
@@ -3765,8 +6435,9 @@ public class MainActivity extends Activity {
                 lp.voiceStrength = strength.getProgress() / 100.0;
             }
         };
-        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីប្តូរ"), true);
+        final CheckBox normalize = toggle(T("Normalize បន្ទាប់ពីប្តូរ"), false);
         c2.addView(normalize);
+        wireNormalize(normalize, lp);
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "voice-changed");
@@ -3782,13 +6453,12 @@ public class MainActivity extends Activity {
                         AudioEngine.Pcm pcm = decodeSlot(0);
                         if (fx == 0) pcm = AudioEngine.pitchShift(pcm, 1.0 - 0.45 * s);
                         else if (fx == 1) pcm = AudioEngine.pitchShift(pcm, 1.0 + 0.9 * s);
-                        else if (fx == 2) pcm = AudioEngine.ringModulate(pcm, 30 + 70 * s, 0.3 + 0.7 * s);
-                        else if (fx == 3) pcm = AudioEngine.echo(pcm, 0.25, 0.3 + 0.5 * s, 0.55);
+                        else if (fx == 2) pcm = AudioEngine.ringModulate(pcm, 30 + 70 * s, LiveDsp.robotMix(s));
+                        else if (fx == 3) pcm = AudioEngine.echo(pcm, 0.25, LiveDsp.echoFeedback(s), LiveDsp.echoWet(s));
                         else pcm = AudioEngine.reverb(pcm, s);
                         if (norm) pcm = AudioEngine.normalize(pcm, 0.95);
                         File f = new File(outputsDir(), out);
-                        writeFormat(pcm, f, format);
-                        return one(f);
+                        return one(writeFormat(pcm, f, format));
                     }
                 });
             }
@@ -3796,6 +6466,12 @@ public class MainActivity extends Activity {
     }
 
     // ---- 15) Recorder screen ----
+    // Records to rec-*.part.m4a (never listed/deletable while
+    // recording; process death leaves a marked partial that
+    // startup cleanup removes), renamed to rec-*.m4a only on a
+    // clean stop. Leaving the screen / pausing / rotating
+    // finalizes and saves; max duration + storage limits stop
+    // cleanly with a short message.
     private void buildRecorderScreen(LinearLayout col) {
         LinearLayout c1 = card(T("ថតសម្លេងថ្មី"));
         recTimerText = new TextView(this);
@@ -3830,42 +6506,109 @@ public class MainActivity extends Activity {
         col.addView(c1);
 
         LinearLayout c2 = card(T("សម្លេងដែលថតហើយ"));
-        List<File> recs = recordings();
-        if (recs.isEmpty()) {
-            c2.addView(mutedLabel(T("មិនទាន់មានសម្លេងថតទេ។ ចុច ថត សិន។")));
-        }
-        SimpleDateFormat fmt = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US);
-        for (final File f : recs) {
-            LinearLayout r = new LinearLayout(this);
-            r.setOrientation(LinearLayout.VERTICAL);
-            r.setPadding(0, dp(6), 0, dp(6));
-            r.addView(label(f.getName() + "\n" + (f.length() / 1024) + " KB • "
-                    + fmt.format(new Date(f.lastModified()))));
-            LinearLayout btns = new LinearLayout(this);
-            btns.setOrientation(LinearLayout.HORIZONTAL);
-            btns.addView(smallBtn(T("ចាក់"), T("ចាក់ ") + f.getName(), new View.OnClickListener() {
-                @Override public void onClick(View v) { playPreview(SimpleFileProvider.uriFor(f), 0); }
-            }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            btns.addView(smallBtn("Trim", T("យកទៅកាត់ Trim"), new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    files.clear();
-                    setFileAt(0, SimpleFileProvider.uriFor(f));
-                    openTool(OP_TRIM, true);
-                }
-            }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            btns.addView(smallBtn(T("ចែករំលែក"), T("ចែករំលែក ") + f.getName(), new View.OnClickListener() {
-                @Override public void onClick(View v) { shareFile(f); }
-            }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            btns.addView(smallBtn(T("លុប"), T("លុប ") + f.getName(), new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    if (f.delete()) { toast(T("លុបហើយ")); openTool(OP_REC, true); }
-                    else toast(T("លុបមិនបានទេ"));
-                }
-            }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            r.addView(btns);
-            c2.addView(r);
-        }
         col.addView(c2);
+        loadRecordingsAsync(c2);
+    }
+
+    /** Recordings list off the UI thread; .part files excluded. */
+    private void loadRecordingsAsync(final LinearLayout container) {
+        final String opAtStart = currentOp;
+        safeIo(new Runnable() {
+            @Override public void run() {
+                final List<File> recs = recordings();
+                final List<long[]> meta = new ArrayList<long[]>();
+                for (File f : recs) {
+                    meta.add(new long[]{f.length(), f.lastModified()});
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (opAtStart == null
+                                ? currentOp != null
+                                : !opAtStart.equals(currentOp)) return;
+                        if (recs.isEmpty()) {
+                            container.addView(mutedLabel(T("មិនទាន់មានសម្លេងថតទេ។ ចុច ថត សិន។")));
+                        }
+                        SimpleDateFormat fmt = new SimpleDateFormat(
+                                "dd/MM/yyyy HH:mm",
+                                Strings.locale(Strings.lang));
+                        for (int i = 0; i < recs.size(); i++) {
+                            final File f = recs.get(i);
+                            long[] m = meta.get(i);
+                            LinearLayout r = new LinearLayout(
+                                    MainActivity.this);
+                            r.setOrientation(LinearLayout.VERTICAL);
+                            r.setPadding(0, dp(6), 0, dp(6));
+                            r.addView(label(f.getName() + "\n"
+                                    + (m[0] / 1024) + " KB • "
+                                    + fmt.format(new Date(m[1]))));
+                            LinearLayout btns = new LinearLayout(
+                                    MainActivity.this);
+                            btns.setOrientation(LinearLayout.HORIZONTAL);
+                            btns.addView(smallBtn(T("ចាក់"), T("ចាក់ ") + f.getName(), new View.OnClickListener() {
+                                @Override public void onClick(View v) { playPreview(SimpleFileProvider.uriFor(f), 0); }
+                            }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                            btns.addView(smallBtn("Trim", T("យកទៅកាត់ Trim"), new View.OnClickListener() {
+                                @Override public void onClick(View v) {
+                                    List<Uri> trimSlots = slotsFor(OP_TRIM);
+                                    trimSlots.clear();
+                                    trimSlots.add(SimpleFileProvider.uriFor(f));
+                                    openTool(OP_TRIM, true);
+                                }
+                            }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                            btns.addView(smallBtn(T("ចែករំលែក"), T("ចែករំលែក ") + f.getName(), new View.OnClickListener() {
+                                @Override public void onClick(View v) { shareFile(f); }
+                            }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                            btns.addView(smallBtn(T("លុប"), T("លុប ") + f.getName(), new View.OnClickListener() {
+                                @Override public void onClick(View v) {
+                                    confirmDeleteRecording(f);
+                                }
+                            }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                            r.addView(btns);
+                            container.addView(r);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void confirmDeleteRecording(final File f) {
+        if (recording && recFile != null && f.getName().equals(
+                FileLogic.recordingFinalName(recFile.getName()))) {
+            toast(T("កំពុងថតហើយ"));
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(T("លុប"))
+                .setMessage(f.getName() + "\n"
+                        + T("លុបសម្លេងថតនេះមែនទេ?"))
+                .setPositiveButton(T("លុប"),
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d, int w) {
+                        safeIo(new Runnable() {
+                            @Override public void run() {
+                                deleteMediaStoreCopy(f);
+                                final boolean gone = !f.exists()
+                                        || f.delete();
+                                runOnUiThread(new Runnable() {
+                                    @Override public void run() {
+                                        toast(gone ? T("លុបហើយ")
+                                                : T("លុបមិនបានទេ"));
+                                        if (gone && OP_REC.equals(
+                                                currentOp)) {
+                                            openTool(OP_REC, true);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton(T("បោះបង់"), null)
+                .show();
     }
 
     private List<File> recordings() {
@@ -3873,44 +6616,86 @@ public class MainActivity extends Activity {
         File[] all = outputsDir().listFiles();
         if (all != null) {
             for (File f : all) {
-                if (f.isFile() && f.getName().startsWith("rec-")) list.add(f);
+                if (f.isFile() && f.getName().startsWith("rec-")
+                        && !FileLogic.isTempFile(f.getName())
+                        && f.length() > 2048) {
+                    list.add(f);
+                }
             }
         }
-        File[] arr = list.toArray(new File[0]);
-        Arrays.sort(arr, new Comparator<File>() {
+        Collections.sort(list, new Comparator<File>() {
             @Override public int compare(File a, File b) {
                 return Long.compare(b.lastModified(), a.lastModified());
             }
         });
-        return Arrays.asList(arr);
+        return list;
+    }
+
+    private long recElapsedMs() {
+        long ms = System.currentTimeMillis() - recStartMs
+                - recPausedTotalMs;
+        if (recPaused) ms -= (System.currentTimeMillis()
+                - recPauseStartMs);
+        return Math.max(0, ms);
     }
 
     private String recTimerLabel() {
-        long ms = System.currentTimeMillis() - recStartMs - recPausedTotalMs;
-        if (recPaused) ms -= (System.currentTimeMillis() - recPauseStartMs);
-        if (ms < 0) ms = 0;
-        long sec = ms / 1000;
+        long sec = recElapsedMs() / 1000;
         return String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60);
+    }
+
+    private long freeBytes() {
+        try {
+            return outputsDir().getUsableSpace();
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     private final Runnable recTicker = new Runnable() {
         @Override public void run() {
             if (!recording) return;
-            if (recTimerText != null) recTimerText.setText(recTimerLabel());
+            if (recTimerText != null && OP_REC.equals(currentOp)) {
+                recTimerText.setText(recTimerLabel());
+            }
             if (recLevelBar != null && recorder != null && !recPaused) {
                 try {
                     int amp = recorder.getMaxAmplitude();
                     recLevelBar.setProgress(Math.min(100, amp * 100 / 32767));
                 } catch (Exception ignored) { }
             }
-            recHandler.postDelayed(this, 120);
+            int reason = FileLogic.recordingStopReason(
+                    recElapsedMs(), freeBytes());
+            if (reason == 1) {
+                toast(T("ថតដល់ពេលកំណត់ បានរក្សាទុកហើយ"));
+                finalizeRecording(true);
+                return;
+            }
+            if (reason == 2) {
+                toast(T("ទំហំផ្ទុកជិតពេញ បានឈប់ថត"));
+                finalizeRecording(true);
+                return;
+            }
+            recHandler.postDelayed(this, 250);
         }
     };
 
     private void startRecording() {
         if (recording) { toast(T("កំពុងថតហើយ")); return; }
+        if (!FileLogic.canStartRecording(freeBytes())) {
+            toast(T("ទំហំផ្ទុកមិនគ្រប់សម្រាប់ថតទេ"));
+            return;
+        }
         stopPlayer();
-        recFile = new File(outputsDir(), "rec-" + stamp() + ".m4a");
+        stopRecognition();
+        if (tts != null && !ttsSaving) {
+            try { tts.stop(); } catch (Exception ignored) { }
+        }
+        requestAudioFocus();
+        File finalFile = OutputNames.uniqueFile(outputsDir(),
+                "rec-" + stamp() + ".m4a");
+        recFile = new File(outputsDir(),
+                FileLogic.recordingPartName(finalFile.getName()));
         try {
             recorder = new MediaRecorder();
             recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
@@ -3918,6 +6703,44 @@ public class MainActivity extends Activity {
             recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
             recorder.setAudioEncodingBitRate(128000);
             recorder.setAudioSamplingRate(44100);
+            recorder.setMaxDuration((int) FileLogic.MAX_RECORD_MS);
+            long free = freeBytes();
+            if (free > 0) {
+                recorder.setMaxFileSize(Math.max(1024 * 1024,
+                        free - FileLogic.KEEP_FREE_BYTES));
+            }
+            recorder.setOnErrorListener(
+                    new MediaRecorder.OnErrorListener() {
+                @Override public void onError(MediaRecorder mr,
+                        int what, int extra) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (recording) {
+                                toast(T("ថតមានបញ្ហា មិនបានរក្សាទុកទេ"));
+                                finalizeRecording(false);
+                            }
+                        }
+                    });
+                }
+            });
+            recorder.setOnInfoListener(
+                    new MediaRecorder.OnInfoListener() {
+                @Override public void onInfo(MediaRecorder mr,
+                        int what, int extra) {
+                    if (what == MediaRecorder
+                                    .MEDIA_RECORDER_INFO_MAX_DURATION_REACHED
+                            || what == MediaRecorder
+                                    .MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (recording) {
+                                    finalizeRecording(true);
+                                }
+                            }
+                        });
+                    }
+                }
+            });
             recorder.setOutputFile(recFile.getAbsolutePath());
             recorder.prepare();
             recorder.start();
@@ -3926,11 +6749,12 @@ public class MainActivity extends Activity {
             recPausedTotalMs = 0;
             recStartMs = System.currentTimeMillis();
             recHandler.post(recTicker);
-            
         } catch (Exception e) {
             toast(T("ចាប់ផ្តើមថតមិនបានទេ៖ ") + e.getMessage());
             if (recorder != null) { try { recorder.release(); } catch (Exception ignored) { } recorder = null; }
+            if (recFile != null) { recFile.delete(); recFile = null; }
             recording = false;
+            abandonAudioFocus();
         }
     }
 
@@ -3956,27 +6780,98 @@ public class MainActivity extends Activity {
 
     private void stopRecording() {
         if (!recording || recorder == null) { toast(T("មិនទាន់ចាប់ផ្តើមថតទេ")); return; }
-        String name = recFile == null ? "" : recFile.getName();
+        finalizeRecording(true);
+    }
+
+    /**
+     * Stop, validate, rename .part -> final, copy to MediaStore
+     * off-UI. Failed/empty/too-short recordings are deleted and
+     * never listed. feedback=false during onDestroy (the saved
+     * file is listed when the screen returns).
+     */
+    private void finalizeRecording(boolean feedback) {
+        finalizeRecording(feedback, feedback);
+    }
+
+    private void finalizeRecording(boolean feedback,
+            boolean rebuild) {
+        if (!recording && recorder == null) return;
+        long elapsed = recElapsedMs();
+        File part = recFile;
+        boolean stopped = false;
         try {
-            recorder.stop();
-            toast(T("រក្សាទុកសម្លេងថតហើយ ") + name);
-            if (recFile != null) copyToMediaStore(recFile);
-        } catch (Exception e) {
-            toast(T("ថតខ្លីពេក ឬមានបញ្ហា — សាកថតយូរជាងនេះ។"));
-            if (recFile != null && recFile.length() == 0) recFile.delete();
+            if (recorder != null) recorder.stop();
+            stopped = true;
+        } catch (Exception ignored) {
         } finally {
-            try { recorder.release(); } catch (Exception ignored) { }
-            recorder = null;
+            if (recorder != null) {
+                try { recorder.release(); } catch (Exception ignored) { }
+                recorder = null;
+            }
             recording = false;
             recPaused = false;
             recHandler.removeCallbacks(recTicker);
             if (recLevelBar != null) recLevelBar.setProgress(0);
-            if (OP_REC.equals(currentOp)) openTool(OP_REC, true);
+            abandonAudioFocus();
+        }
+        recFile = null;
+        File saved = null;
+        if (stopped && part != null && FileLogic.recordingUsable(
+                part.length(), elapsed)) {
+            File dest = OutputNames.uniqueFile(outputsDir(),
+                    FileLogic.recordingFinalName(part.getName()));
+            if (part.renameTo(dest)) saved = dest;
+        }
+        if (saved != null) {
+            final File done = saved;
+            safeIo(new Runnable() {
+                @Override public void run() {
+                    copyToMediaStore(done);
+                }
+            });
+            if (feedback && !isFinishing() && !isDestroyed()) {
+                toast(T("រក្សាទុកសម្លេងថតហើយ ") + done.getName());
+            }
+        } else {
+            if (part != null) {
+                try { part.delete(); } catch (Exception ignored) { }
+            }
+            if (feedback && !isFinishing() && !isDestroyed()) {
+                toast(T("ថតខ្លីពេក មិនបានរក្សាទុកទេ"));
+            }
+        }
+        if (rebuild && OP_REC.equals(currentOp)
+                && !isFinishing() && !isDestroyed()) {
+            openTool(OP_REC, true);
         }
     }
 
     // ---- 16) Convert to WAV screen ----
-    // ---- 17) Mastering screen (v1.8) ----
+    // ---- 17) Sound Mastering screen ----
+    /** Slider in 0.5 dB steps with a truthful dB label:
+     *  value = offsetDb + progress * 0.5. */
+    private SeekBar sliderDb(LinearLayout parent, final String label,
+                             int max, int progress, final double offsetDb) {
+        controlCount++;
+        final TextView lab = label(String.format(Locale.US,
+                "%s: %+.1f dB", label, offsetDb + progress * 0.5));
+        parent.addView(lab);
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(max);
+        sb.setProgress(progress);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p,
+                                                  boolean fromUser) {
+                lab.setText(String.format(Locale.US,
+                        "%s: %+.1f dB", label, offsetDb + p * 0.5));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        parent.addView(sb);
+        return sb;
+    }
+
     private void buildMasteringScreen(LinearLayout col) {
         final LiveDsp.Params lp = new LiveDsp.Params();
         final Runnable[] syncBox = new Runnable[1];
@@ -3994,103 +6889,139 @@ public class MainActivity extends Activity {
         LinearLayout c2 = card("Preset");
         final RadioGroup preset = radioChoice(c2, new String[]{
                 "Loud", "Clear",
-                "Warm", "Punchy"}, 0);
+                "Warm", "Punchy"}, 1);
 
         LinearLayout c3 = card("EQ / Comp / Limiter");
-        // loudness slider: progress 0..18 -> target -24+progress dB
-        final SeekBar loudSb = slider(c3, "Loudness: %d", 18, 10);
-        // ceiling: 0..6 -> -progress dB
-        final SeekBar ceilSb = slider(c3, "Limiter: -%d dB", 6, 1);
-        // width: 0..200 -> /100
+        // All dB sliders are 0.5 dB steps; labels show real dB.
+        final SeekBar loudSb = sliderDb(c3, "Loudness", 36, 20, -24);
+        final SeekBar ceilSb = sliderDb(c3, "Limiter ceiling", 12, 10, -6);
         final SeekBar widthSb = slider(c3, "Width: %d%%", 200, 100);
-        // bass/treble: 0..24 -> -12..+12
-        final SeekBar bassSb = slider(c3, "Bass: %d", 24, 12);
-        final SeekBar trebSb = slider(c3, "Treble: %d", 24, 12);
-        final SeekBar compSb = slider(c3, "Comp: %d%%", 100, 50);
-        final SeekBar deEssSb = slider(c3, "De-esser: %d%%", 100, 30);
-        final CheckBox normalize = toggle("Normalize", true);
-        c3.addView(normalize);
+        final SeekBar bassSb = sliderDb(c3, "Bass", 48, 22, -12);
+        final SeekBar trebSb = sliderDb(c3, "Treble", 48, 32, -12);
+        final SeekBar compSb = slider(c3, "Comp: %d%%", 100, 40);
+        final SeekBar deEssSb = slider(c3, "De-esser: %d%%", 100, 50);
+        // No Normalize toggle: loudness target + limiter ceiling
+        // are measured and honoured together (plan), preview=export.
         syncBox[0] = new Runnable() {
             @Override public void run() {
-                lp.masterBassDb = bassSb.getProgress() - 12;
-                lp.masterTrebDb = trebSb.getProgress() - 12;
+                lp.masterBassDb = -12 + bassSb.getProgress() * 0.5;
+                lp.masterTrebDb = -12 + trebSb.getProgress() * 0.5;
                 lp.masterWidth = widthSb.getProgress() / 100.0;
-                lp.masterCeilingDb = -ceilSb.getProgress();
-                lp.masterGainDb = (-24 + loudSb.getProgress()) + 14;
+                lp.masterCeilingDb = -6 + ceilSb.getProgress() * 0.5;
+                lp.masterTargetDb = -24 + loudSb.getProgress() * 0.5;
+                // Measured plan gain; target moves apply at once.
+                lp.masterGainDb = masterPlanGain
+                        + (lp.masterTargetDb - masterPlanTarget);
+                lp.masterCorrectionDb = masterPlanCorrection;
                 lp.masterComp = compSb.getProgress() / 100.0;
                 lp.masterDeEss = deEssSb.getProgress() / 100.0;
+                if (live != null && liveParams == lp)
+                    scheduleMasterPlan(lp);
             }
         };
-        c3.addView(actionButton("Preset", "Preset",
-                new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                int p = preset.getCheckedRadioButtonId();
-                if (p == 1) { // Loud
-                    loudSb.setProgress(14); ceilSb.setProgress(1);
-                    widthSb.setProgress(110); bassSb.setProgress(15); trebSb.setProgress(14); compSb.setProgress(70); deEssSb.setProgress(30);
-                } else if (p == 2) { // Clear
-                    loudSb.setProgress(10); ceilSb.setProgress(1);
-                    widthSb.setProgress(100); bassSb.setProgress(11); trebSb.setProgress(16); compSb.setProgress(40); deEssSb.setProgress(50);
-                } else if (p == 3) { // Warm
-                    loudSb.setProgress(8); ceilSb.setProgress(2);
-                    widthSb.setProgress(90); bassSb.setProgress(16); trebSb.setProgress(10); compSb.setProgress(35); deEssSb.setProgress(20);
-                } else { // Punchy
-                    loudSb.setProgress(12); ceilSb.setProgress(1);
-                    widthSb.setProgress(120); bassSb.setProgress(18); trebSb.setProgress(13); compSb.setProgress(65); deEssSb.setProgress(35);
-                }
+        final boolean[] applyingAuto = new boolean[1];
+        // Preset radio applies immediately, live during playback.
+        preset.setOnCheckedChangeListener(
+                new RadioGroup.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(RadioGroup g, int id) {
+                if (restoringState || applyingAuto[0]) return;
+                // {loud, ceil, width, bass, treb, comp, deEss} sliders
+                int[][] presets = {
+                        {28, 10, 110, 30, 28, 70, 30},   // Loud -10dB
+                        {20, 10, 100, 22, 32, 40, 50},   // Clear -14dB
+                        {16, 8, 90, 32, 20, 35, 20},    // Warm -16dB
+                        {24, 10, 120, 36, 26, 65, 35}};  // Punchy -12dB
+                int[] v = presets[Math.min(3, Math.max(0, id - 1))];
+                loudSb.setProgress(v[0]); ceilSb.setProgress(v[1]);
+                widthSb.setProgress(v[2]); bassSb.setProgress(v[3]);
+                trebSb.setProgress(v[4]); compSb.setProgress(v[5]);
+                deEssSb.setProgress(v[6]);
+                liveSyncRun.run();
             }
-        }));
+        });
 
-        // Auto card: on-device analysis chooses settings, then plays.
+        // Auto: on-device analysis chooses settings, then plays.
+        // Single decode: the analyzed PCM is the preview PCM.
         LinearLayout aiCard = card("Auto");
         final TextView aiResult = mutedLabel("");
         aiCard.addView(aiResult);
-        aiCard.addView(actionButton("Sound Mastering", "Sound Mastering",
+        aiCard.addView(registerBusyView(actionButton(
+                "Sound Mastering", "Sound Mastering",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
+                if (!acquireJob()) return;
+                final String opAtStart = currentOp;
+                final boolean reuse = live != null && liveParams == lp;
+                if (live != null && !reuse) stopLive();
                 final ProgressDialog pd = showProgress("");
-                new Thread(new Runnable() {
+                safeHeavy(new Runnable() {
                     @Override public void run() {
                         try {
-                            AudioEngine.Pcm pcm = decodeSlot(0);
-                            final AudioEngine.AiMaster a = AudioEngine.aiAnalyze(pcm);
-                            // Apply chosen settings to preset + sliders.
+                            final AudioEngine.Pcm pcm = reuse
+                                    ? live.trackPcm(0)
+                                    : AudioEngine.decodeLimited(
+                                            MainActivity.this, fileAt(0),
+                                            LivePreview.MAX_MINUTES * 60);
+                            final AudioEngine.AiMaster a =
+                                    AudioEngine.aiAnalyze(pcm);
                             final String[] presetNames = {
-                                    "Loud", "Clear",
-                                    "Warm", "Punchy"};
+                                    "Loud", "Clear", "Warm", "Punchy"};
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     dismissProgress(pd);
-                                    if (isFinishing() || isDestroyed()) return;
+                                    releaseJob();
+                                    if (isFinishing() || isDestroyed()
+                                            || !opAtStart.equals(currentOp))
+                                        return;
+                                    applyingAuto[0] = true;
                                     preset.check(a.preset + 1);
-                                    loudSb.setProgress((int) Math.round(a.targetDb + 24));
-                                    ceilSb.setProgress((int) Math.round(-a.ceilingDb));
-                                    widthSb.setProgress((int) Math.round(a.width * 100));
-                                    bassSb.setProgress((int) Math.round(a.bassDb + 12));
-                                    trebSb.setProgress((int) Math.round(a.trebleDb + 12));
-                                    normalize.setChecked(true);
-                                    compSb.setProgress((int) Math.round(a.comp * 100));
-                                    deEssSb.setProgress((int) Math.round(a.deEss * 100));
+                                    loudSb.setProgress((int) Math.round(
+                                            (a.targetDb + 24) * 2));
+                                    ceilSb.setProgress((int) Math.round(
+                                            (a.ceilingDb + 6) * 2));
+                                    widthSb.setProgress((int) Math.round(
+                                            a.width * 100));
+                                    bassSb.setProgress((int) Math.round(
+                                            (a.bassDb + 12) * 2));
+                                    trebSb.setProgress((int) Math.round(
+                                            (a.trebleDb + 12) * 2));
+                                    compSb.setProgress((int) Math.round(
+                                            a.comp * 100));
+                                    deEssSb.setProgress((int) Math.round(
+                                            a.deEss * 100));
+                                    applyingAuto[0] = false;
                                     aiResult.setText(presetNames[a.preset]);
                                     // Done -> listen immediately.
-                                    if (liveSyncRun != null) liveSyncRun.run();
-                                    startLive(new int[]{0}, lp, liveSyncRun, -1);
+                                    liveSyncRun.run();
+                                    if (reuse) {
+                                        startLive(new int[]{0}, lp,
+                                                liveSyncRun, -1);
+                                    } else {
+                                        startLiveWithPcm(new int[]{0},
+                                                new AudioEngine.Pcm[]{pcm},
+                                                new int[]{0}, lp,
+                                                liveSyncRun, -1);
+                                    }
                                 }
                             });
                         } catch (final Throwable t) {
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     dismissProgress(pd);
-                                    aiResult.setText(T("វិភាគមិនបានទេ៖ ") + t.getMessage());
-                                    toast(T("វិភាគមិនបានទេ៖ ") + t.getMessage());
+                                    releaseJob();
+                                    if (!opAtStart.equals(currentOp)) return;
+                                    aiResult.setText(T("វិភាគមិនបានទេ៖ ")
+                                            + t.getMessage());
+                                    toast(T("វិភាគមិនបានទេ៖ ")
+                                            + t.getMessage());
                                 }
                             });
                         }
                     }
-                }).start();
+                });
             }
-        }));
+        })));
         col.addView(aiCard);
         col.addView(c2);
         col.addView(c3);
@@ -4098,16 +7029,21 @@ public class MainActivity extends Activity {
         LinearLayout c4 = card("Peak / Loudness");
         final TextView analysis = mutedLabel("");
         c4.addView(analysis);
-        c4.addView(actionButton("Peak / Loudness", "Peak / Loudness",
+        c4.addView(registerBusyView(actionButton(
+                "Peak / Loudness", "Peak / Loudness",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
+                if (!acquireJob()) return;
+                final String opAtStart = currentOp;
                 final ProgressDialog pd = showProgress("");
-                new Thread(new Runnable() {
+                safeHeavy(new Runnable() {
                     @Override public void run() {
                         String msg;
                         try {
-                            AudioEngine.Pcm pcm = decodeSlot(0);
+                            AudioEngine.Pcm pcm = (live != null
+                                    && liveParams == lp)
+                                    ? live.trackPcm(0) : decodeSlot(0);
                             msg = String.format(Locale.US,
                                     T("Peak៖ %.1f dBFS\nLoudness (RMS)៖ %.1f dBFS\nរយៈពេល៖ %s"),
                                     AudioEngine.peakDbfs(pcm),
@@ -4120,26 +7056,27 @@ public class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
                                 dismissProgress(pd);
+                                releaseJob();
+                                if (!opAtStart.equals(currentOp)) return;
                                 analysis.setText(m);
                                 toast(T("វិភាគរួចហើយ"));
                             }
                         });
                     }
-                }).start();
+                });
             }
-        }));
+        })));
         col.addView(c4);
 
         final EditText nameF = outputNameField(col, "mastered");
         col.addView(saveFormatButtons(new FormatAction() {
             @Override public void start(final String format) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
-                final double target = -24 + loudSb.getProgress();
-                final double ceil = -ceilSb.getProgress();
+                final double target = -24 + loudSb.getProgress() * 0.5;
+                final double ceil = -6 + ceilSb.getProgress() * 0.5;
                 final double width = widthSb.getProgress() / 100.0;
-                final double bass = bassSb.getProgress() - 12;
-                final double treb = trebSb.getProgress() - 12;
-                final boolean norm = normalize.isChecked();
+                final double bass = -12 + bassSb.getProgress() * 0.5;
+                final double treb = -12 + trebSb.getProgress() * 0.5;
                 final double comp = compSb.getProgress() / 100.0;
                 final double deEss = deEssSb.getProgress() / 100.0;
                 final String out = outName(nameF, "mastered", extFor(format));
@@ -4148,26 +7085,31 @@ public class MainActivity extends Activity {
                         AudioEngine.Pcm pcm = AudioEngine.soundMastering(
                                 decodeSlot(0), bass, treb, width, target, ceil,
                                 comp, deEss);
-                        if (norm) pcm = AudioEngine.normalize(pcm,
-                                Math.pow(10.0, ceil / 20.0));
                         File f = new File(outputsDir(), out);
-                        writeFormat(pcm, f, format);
-                        return one(f);
+                        return one(writeFormat(pcm, f, format));
                     }
                 });
             }
         }));
     }
 
+
     private void buildWavScreen(LinearLayout col) {
+        final LiveDsp.Params lp = new LiveDsp.Params();
+        lp.softLimitOn = false; // preview = converted result
+        final Runnable[] syncBox = new Runnable[1];
+        final Runnable liveSyncRun = new Runnable() {
+            @Override public void run() {
+                if (syncBox[0] != null) syncBox[0].run();
+            }
+        };
         LinearLayout c1 = card(T("១. ជ្រើសឯកសារ"));
         c1.addView(fileSlotRow(0, T("ឯកសារ"), "*/*", T("ជ្រើសឯកសារសម្លេង ឬវីដេអូ")));
-        final LiveDsp.Params lp = new LiveDsp.Params();
-        c1.addView(liveRow(new int[]{0}, lp, null));
+        c1.addView(liveRow(new int[]{0}, lp, liveSyncRun));
         col.addView(c1);
 
         final double dur = fileAt(0) == null ? -1
-                : AudioEngine.probeDurationSec(this, fileAt(0));
+                : probeDur(fileAt(0));
         LinearLayout c2 = card(T("២. ទម្រង់ WAV ចេញ"));
         final int[] rates = {16000, 22050, 44100, 48000};
         final RadioGroup rate = radioChoice(c2, new String[]{
@@ -4179,10 +7121,22 @@ public class MainActivity extends Activity {
                 T("Stereo — ២ ឆានែល"), T("Mono — ១ ឆានែល (តូចជាង)")}, 0);
         final TextView estimate = mutedLabel("");
         c2.addView(estimate);
+        // Preview plays the converted format, not the original.
+        syncBox[0] = new Runnable() {
+            @Override public void run() {
+                lp.forceRate = rates[Math.min(3,
+                        Math.max(0, rate.getCheckedRadioButtonId() - 1))];
+                lp.forceChannels = chans.getCheckedRadioButtonId() == 1
+                        ? 2 : 1;
+            }
+        };
+        syncBox[0].run();
         Runnable updateEstimate = new Runnable() {
             @Override public void run() {
-                if (dur <= 0) {
+                if (fileAt(0) == null) {
                     estimate.setText(T("ទំហំប៉ាន់ស្មាន៖ ជ្រើសឯកសារសិន"));
+                } else if (dur <= 0) {
+                    estimate.setText("?");
                 } else {
                     int r = rates[Math.min(3, rate.getCheckedRadioButtonId() - 1)];
                     int ch = chans.getCheckedRadioButtonId() == 1 ? 2 : 1;
@@ -4192,36 +7146,40 @@ public class MainActivity extends Activity {
                 }
             }
         };
-        rate.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+        RadioGroup.OnCheckedChangeListener formatChanged =
+                new RadioGroup.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(RadioGroup g, int id) {
                 RadioButton rb = (RadioButton) g.findViewById(id);
-                if (rb != null) toast(T("ជ្រើស៖ ") + rb.getText());
+                if (rb != null && !restoringState)
+                    toast(T("ជ្រើស៖ ") + rb.getText());
                 updateEstimate.run();
+                syncBox[0].run();
+                if (!restoringState && live != null && liveParams == lp
+                        && (live.sampleRate() != lp.forceRate
+                            || live.channelCount() != lp.forceChannels)) {
+                    reloadLive(new int[]{0}, lp, liveSyncRun);
+                }
             }
-        });
-        chans.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
-            @Override public void onCheckedChanged(RadioGroup g, int id) {
-                RadioButton rb = (RadioButton) g.findViewById(id);
-                if (rb != null) toast(T("ជ្រើស៖ ") + rb.getText());
-                updateEstimate.run();
-            }
-        });
+        };
+        rate.setOnCheckedChangeListener(formatChanged);
+        chans.setOnCheckedChangeListener(formatChanged);
         updateEstimate.run();
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "converted");
-        col.addView(saveFormatButtons(new FormatAction() {
+        // WAV only here: an MP3 button on the Convert-to-WAV
+        // screen (with a WAV size estimate) was misleading.
+        col.addView(saveWavButton(new FormatAction() {
             @Override public void start(final String format) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសឯកសារសិន")); return; }
                 final int r = rates[Math.min(3, rate.getCheckedRadioButtonId() - 1)];
                 final int ch = chans.getCheckedRadioButtonId() == 1 ? 2 : 1;
-                final String out = outName(nameF, "converted", extFor(format));
+                final String out = outName(nameF, "converted", ".wav");
                 runJob("Convert to WAV", new Job() {
                     @Override public List<File> run() throws Exception {
                         AudioEngine.Pcm pcm = AudioEngine.resample(decodeSlot(0), r, ch);
                         File f = new File(outputsDir(), out);
-                        writeFormat(pcm, f, format);
-                        return one(f);
+                        return one(writeFormat(pcm, f, "wav"));
                     }
                 });
             }
@@ -4231,21 +7189,44 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
     // MediaStore copy (best-effort)
     // ------------------------------------------------------------------
+    /**
+     * Copy to Music/Movies/Downloads AudioEditor. Background
+     * threads only. Re-copying the same file replaces the old
+     * copy instead of accumulating duplicates. Text goes to
+     * Downloads (the audio collection rejects .txt silently);
+     * before Android 10 there is no Downloads collection, so
+     * the app-folder copy stays primary for .txt.
+     */
     private void copyToMediaStore(File f) {
         try {
-            boolean video = f.getName().toLowerCase().endsWith(".mp4");
+            int kind = FileLogic.mediaCollectionFor(f.getName());
+            if (kind == FileLogic.COLLECTION_DOWNLOADS
+                    && Build.VERSION.SDK_INT < 29) {
+                return;
+            }
+            deleteMediaStoreCopy(f); // replace, never duplicate
             ContentValues v = new ContentValues();
             v.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName());
             v.put(MediaStore.MediaColumns.MIME_TYPE, mimeFor(f));
             if (Build.VERSION.SDK_INT >= 29) {
+                String folder = kind == FileLogic.COLLECTION_VIDEO
+                        ? "Movies"
+                        : kind == FileLogic.COLLECTION_DOWNLOADS
+                                ? "Download" : "Music";
                 v.put(MediaStore.MediaColumns.RELATIVE_PATH,
-                        (video ? "Movies" : "Music") + "/AudioEditor");
+                        folder + "/AudioEditor");
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
             }
-            Uri collection = video
+            Uri collection = kind == FileLogic.COLLECTION_VIDEO
                     ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                    : MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                    : kind == FileLogic.COLLECTION_DOWNLOADS
+                            ? MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                            : MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
             Uri uri = getContentResolver().insert(collection, v);
             if (uri == null) return;
+            // Remember the copy so Outputs delete removes it too.
+            prefs().edit().putString("ms_uri_" + f.getName(),
+                    uri.toString()).apply();
             OutputStream os = null;
             FileInputStream in = null;
             try {
@@ -4262,6 +7243,13 @@ public class MainActivity extends Activity {
             } finally {
                 if (in != null) try { in.close(); } catch (Exception ignored) { }
                 if (os != null) try { os.close(); } catch (Exception ignored) { }
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                try {
+                    getContentResolver().update(uri, done, null, null);
+                } catch (Exception ignored) { }
             }
         } catch (Throwable ignored) {
             // App-folder copy in Outputs is the primary result.

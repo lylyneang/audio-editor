@@ -3,7 +3,14 @@ import com.lyly.audioeditor.AudioEngine;
 import com.lyly.audioeditor.WatchAds;
 import com.lyly.audioeditor.Security;
 import com.lyly.audioeditor.AdsConfig;
+import com.lyly.audioeditor.ProLogic;
+import com.lyly.audioeditor.Strings;
 import com.lyly.audioeditor.LiveDsp;
+import com.lyly.audioeditor.LivePreview;
+import com.lyly.audioeditor.Mp3Encoder;
+import com.lyly.audioeditor.OutputNames;
+import com.lyly.audioeditor.ToolFiles;
+import com.lyly.audioeditor.FileLogic;
 import com.lyly.audioeditor.AudioEngine.Pcm;
 import java.util.Arrays;
 
@@ -52,7 +59,7 @@ public class TestMain {
         return m;
     }
 
-    public static void main(String[] a) {
+    public static void main(String[] a) throws Exception {
         // --- original-style 15 ---
         Pcm s = tone(44100, 2, 2.0, 10000);
         check("duration 2s", Math.abs(s.durationSec() - 2.0) < 0.001);
@@ -114,7 +121,8 @@ public class TestMain {
         Pcm boosted = AudioEngine.gain(mixed, 1.5);
         Pcm inserted = AudioEngine.insert(boosted, tone(44100, 2, 0.5, 2000), 1.5); // 3.5s
         check("pipeline duration 3.5s", Math.abs(inserted.durationSec() - 3.5) < 0.01);
-        check("pipeline rate/ch stable", inserted.sampleRate == 44100 && inserted.channels == 2);
+        // B35: best format wins (48k from merged part), not first track.
+        check("pipeline rate/ch best", inserted.sampleRate == 48000 && inserted.channels == 2);
         check("pipeline samples within range", maxAbs(inserted) <= 32767 && maxAbs(inserted) > 1000);
         Pcm half1 = AudioEngine.trim(inserted, 0, 1.75);
         Pcm half2 = AudioEngine.trim(inserted, 1.75, inserted.durationSec());
@@ -208,8 +216,11 @@ public class TestMain {
                 constPcm(8000, 1, 1.0, 5000), 1, 1, -2);
         check("mixDelayed negative delay clamped 0",
                 Math.abs(negDelay.durationSec() - 1.0) < 0.001 && negDelay.data[0] == 15000);
-        check("mixDelayed vols + clamp", maxAbs(AudioEngine.mixDelayed(
-                constPcm(8000, 1, 0.5, 30000), constPcm(8000, 1, 0.5, 30000), 1, 1, 0)) == 32767);
+        // B34: soft-limited, never flat-topped at 32767.
+        check("mixDelayed vols soft-limit", maxAbs(AudioEngine.mixDelayed(
+                constPcm(8000, 1, 0.5, 30000), constPcm(8000, 1, 0.5, 30000), 1, 1, 0)) < 32767
+                && maxAbs(AudioEngine.mixDelayed(
+                constPcm(8000, 1, 0.5, 30000), constPcm(8000, 1, 0.5, 30000), 1, 1, 0)) > 29000);
         Pcm many = AudioEngine.mixMany(new Pcm[]{constPcm(8000, 1, 1.0, 1000),
                 constPcm(8000, 1, 1.0, 2000), constPcm(8000, 1, 1.0, 3000)},
                 new double[]{1.0, 0.5, 0.0});
@@ -222,7 +233,7 @@ public class TestMain {
                 && manyLong.data[4000] == 3000 && manyLong.data[12000] == 2000);
         Pcm manyResampled = AudioEngine.mixMany(new Pcm[]{tone(44100, 2, 1.0, 5000),
                 tone(22050, 1, 1.0, 5000)}, new double[]{1, 1});
-        check("mixMany resamples to first track", manyResampled.sampleRate == 44100
+        check("mixMany best format", manyResampled.sampleRate == 44100
                 && manyResampled.channels == 2
                 && Math.abs(manyResampled.durationSec() - 1.0) < 0.01);
         threw = false;
@@ -469,15 +480,15 @@ public class TestMain {
         check("email invalid spaces inside", !Account.isValidEmail("ly ly@example.com"));
         check("email invalid empty/null", !Account.isValidEmail("") && !Account.isValidEmail(null));
         check("email invalid double at", !Account.isValidEmail("a@@example.com"));
-        check("password min 6 ok", Account.isValidPassword("123456"));
-        check("password 5 too short", !Account.isValidPassword("12345"));
+        check("C50 password min 8", Account.isValidPassword("12345678") && !Account.isValidPassword("1234567"));
+        check("C50 password 7 too short for new", !Account.isValidPassword("1234567"));
         check("password null invalid", !Account.isValidPassword(null));
         String salt1 = Account.newSalt();
         String salt2 = Account.newSalt();
         check("salt 32 hex chars", salt1.length() == 32 && salt1.matches("[0-9a-f]{32}"));
         check("salts differ", !salt1.equals(salt2));
         String hash1 = Account.hashPassword("secret123", salt1);
-        check("hash 64 hex chars", hash1.length() == 64 && hash1.matches("[0-9a-f]{64}"));
+        check("C50 hash pbkdf2 form", hash1.startsWith("pbkdf2$" + Account.PBKDF2_ITERATIONS + "$") && hash1.length() > 64);
         check("hash is not plaintext", !hash1.contains("secret123"));
         check("hash deterministic same salt", hash1.equals(Account.hashPassword("secret123", salt1)));
         check("hash differs other salt", !hash1.equals(Account.hashPassword("secret123", salt2)));
@@ -488,7 +499,7 @@ public class TestMain {
         check("verify nulls rejected", !Account.verify(null, salt1, hash1)
                 && !Account.verify("secret123", null, hash1)
                 && !Account.verify("secret123", salt1, null));
-        String tampered = (hash1.charAt(0) == '0' ? "1" : "0") + hash1.substring(1);
+        String tampered = hash1.substring(0, hash1.length() - 1) + (hash1.endsWith("0") ? "1" : "0");
         check("verify tampered hash rejected", !Account.verify("secret123", salt1, tampered));
 
         // v1.7 account gate / migration logic
@@ -515,7 +526,7 @@ public class TestMain {
         check("mastering mono width ignored", monoM.channels == 1 && AudioEngine.peakDbfs(monoM) <= -0.9);
         check("mastering NaN params safe", AudioEngine.mastering(quiet, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN).data.length == quiet.data.length);
 
-        // v1.9 AI mastering analysis decisions
+        // Sound Mastering Auto analysis decisions
         AudioEngine.AiMaster aiQuiet = AudioEngine.aiAnalyze(tone(44100,2,1.0,800));
         check("ai quiet -> Loud preset", aiQuiet.preset == 0 && aiQuiet.targetDb >= -12);
         AudioEngine.AiMaster aiBass = AudioEngine.aiAnalyze(toneFreq(44100,2,1.0,12000,60));
@@ -570,6 +581,106 @@ public class TestMain {
                 && !WatchAds.isComplete(WatchAds.afterAd(WatchAds.afterAd(0))));
 
 
+        // ---- Group C: PRO no-ads-only / expiry / throttle / strings ----
+        long nowC = 1700000000000L;
+        check("C11 pro sub logged in", ProLogic.isPro(true, true, 0, nowC));
+        check("C11 pro rewarded valid", ProLogic.isPro(true, false, nowC + 1000, nowC));
+        check("C11 pro rewarded expired", !ProLogic.isPro(true, false, nowC - 1, nowC));
+        check("C51 pro requires login session", !ProLogic.isPro(false, true, nowC + 99999, nowC));
+        check("C8 ownership owned grants", ProLogic.ownershipAction(true, false) == ProLogic.OWN_GRANT);
+        check("C8 ownership nothing clears sub", ProLogic.ownershipAction(false, false) == ProLogic.OWN_CLEAR);
+        check("C8 ownership pending keeps", ProLogic.ownershipAction(false, true) == ProLogic.OWN_KEEP);
+        check("C8 rewarded kept after sub ends", ProLogic.rewardedStillValid(nowC + 3600000, nowC)
+                && !ProLogic.rewardedStillValid(nowC - 1, nowC));
+        check("C47 interstitial first allowed", ProLogic.interstitialAllowed(false, false, 0, nowC));
+        check("C47 interstitial capped within gap", !ProLogic.interstitialAllowed(false, false, nowC - 60000, nowC));
+        check("C47 interstitial allowed after gap", ProLogic.interstitialAllowed(false, false,
+                nowC - ProLogic.INTERSTITIAL_MIN_GAP_MS, nowC));
+        check("C47 interstitial never for pro/showing", !ProLogic.interstitialAllowed(true, false, 0, nowC)
+                && !ProLogic.interstitialAllowed(false, true, 0, nowC));
+        check("C50 throttle free failures", ProLogic.lockoutMs(ProLogic.FREE_FAILURES) == 0
+                && ProLogic.lockRemainingSec(ProLogic.FREE_FAILURES, nowC, nowC) == 0);
+        check("C50 throttle lockout grows capped", ProLogic.lockoutMs(5) == 30000
+                && ProLogic.lockoutMs(6) == 60000 && ProLogic.lockoutMs(50) == 300000);
+        check("C50 throttle remaining counts down", ProLogic.lockRemainingSec(5, nowC, nowC) == 30
+                && ProLogic.lockRemainingSec(5, nowC, nowC + 31000) == 0);
+        java.util.List<ProLogic.Offer> offers = java.util.Arrays.asList(
+                new ProLogic.Offer("intro", 2), new ProLogic.Offer(null, 1),
+                new ProLogic.Offer("trial", 3));
+        check("C46 base-plan offer chosen not intro", ProLogic.chooseOffer(offers) == 1);
+        check("C46 offer fewest phases fallback", ProLogic.chooseOffer(java.util.Arrays.asList(
+                new ProLogic.Offer("a", 3), new ProLogic.Offer("b", 2))) == 1);
+        check("C46 no offers", ProLogic.chooseOffer(java.util.Collections.<ProLogic.Offer>emptyList()) == -1
+                && ProLogic.chooseOffer(null) == -1);
+        check("C53 locale first launch", ProLogic.langForLocale("km", "KH") == 0
+                && ProLogic.langForLocale("en", "US") == 1
+                && ProLogic.langForLocale("en", "SG") == 6
+                && ProLogic.langForLocale("th", "TH") == 5
+                && ProLogic.langForLocale("fr", "FR") == 9
+                && ProLogic.langForLocale("de", "DE") == 0
+                && ProLogic.langForLocale(null, null) == 0);
+        // PBKDF2 migration: legacy single-round hash still verifies
+        String legacySalt = Account.newSalt();
+        String legacyHash;
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            md.update(Account.fromHex(legacySalt));
+            md.update("oldpass6".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            legacyHash = Account.toHex(md.digest());
+        } catch (Exception e) { throw new RuntimeException(e); }
+        check("C50 legacy hash verifies + needs upgrade",
+                Account.verify("oldpass6", legacySalt, legacyHash)
+                && Account.needsUpgrade(legacyHash)
+                && !Account.verify("wrongpass", legacySalt, legacyHash));
+        String upgraded = Account.hashPassword("oldpass6", legacySalt);
+        check("C50 upgraded hash verifies, no more upgrade",
+                Account.verify("oldpass6", legacySalt, upgraded)
+                && !Account.needsUpgrade(upgraded));
+        check("C50 tampered iterations rejected",
+                !Account.verify("oldpass6", legacySalt,
+                        upgraded.replace("$" + Account.PBKDF2_ITERATIONS + "$", "$99999999$")));
+        // Security v2 derived key + legacy tag migration
+        String v2tag = Security.tag("pro_sub", "pro_monthly|lyly@example.com");
+        check("C50 security v2 tag verifies", Security.verifyTag("pro_sub",
+                "pro_monthly|lyly@example.com", v2tag));
+        String acct2 = Security.accountTag2("Lyly", "lyly@example.com", "s", "h",
+                "Q?", "qs", "qh");
+        check("C12 account tag covers recovery", Security.accountValid2("Lyly",
+                "lyly@example.com", "s", "h", "Q?", "qs", "qh", acct2)
+                && !Security.accountValid2("Lyly", "lyly@example.com", "s", "h",
+                        "Q?", "qs", "swapped", acct2));
+        check("C12 legacy account tag still valid without recovery",
+                Security.accountValid2("Lyly", "lyly@example.com", "salt123",
+                        "hashabc", "", "", "", atag));
+        // Strings completeness x10 + placeholders + honest PRO wording
+        boolean stringsOk = true;
+        boolean placeholdersOk = true;
+        boolean honestOk = true;
+        for (String key : Strings.allKeys()) {
+            String[] tr = Strings.translationsOf(key);
+            if (tr == null || tr.length != 8) { stringsOk = false; break; }
+            for (String v : tr) if (v == null || v.isEmpty()) stringsOk = false;
+            int keyFmt = key.replace("%%", "").split("%", -1).length - 1;
+            for (int lang = 0; lang < 10; lang++) {
+                String v = Strings.tIn(lang, key);
+                if (v == null || v.isEmpty()) stringsOk = false;
+                int fmt = v.replace("%%", "").split("%", -1).length - 1;
+                if (fmt != keyFmt) placeholdersOk = false;
+                String low = v.toLowerCase(java.util.Locale.US);
+                if (low.contains("unlock") || low.contains("$2 /")
+                        || low.contains("real ads from google admob")
+                        && !key.contains("Ads ពិត")) honestOk = false;
+            }
+        }
+        check("C53 strings complete x10", stringsOk && Strings.allKeys().size() > 500);
+        check("C53 strings placeholders valid x10", placeholdersOk);
+        check("C11/C13 no unlock or fake-price wording", honestOk);
+        check("C13 test ads wording present", Strings.tIn(1,
+                "Ads សាកល្បងក្នុងជំនាន់នេះ — គ្មានចំណូលទេ").contains("Test ads"));
+        check("C53 show/hide localized", "Show".equals(Strings.tIn(1, "បង្ហាញ"))
+                && "Hide".equals(Strings.tIn(1, "លាក់"))
+                && !Strings.tIn(9, "បង្ហាញ").equals("បង្ហាញ"));
+
         // v1.15 live preview DSP
         LiveDsp.Params lp = new LiveDsp.Params();
         lp.voiceFx = 0; lp.voiceStrength = 0.6;
@@ -597,10 +708,12 @@ public class TestMain {
         short[] b2 = blk.clone(); eng.process(b2, 4096, gp);
         short[] b3 = blk.clone(); eng.process(b3, 4096, gp);
         check("live gain doubles", b3[b3.length-1] > 7000);
-        // Bypass leaves samples untouched
-        gp.bypass = true; short[] b4 = blk.clone(); eng.process(b4, 4096, gp);
+        // Bypass (unmatched, after crossfade settles) is exact dry
+        gp.bypass = true; gp.abMatch = false;
+        short[] b4 = blk.clone(); eng.process(b4, 4096, gp);
+        b4 = blk.clone(); eng.process(b4, 4096, gp);
         check("live bypass exact", b4[100] == 4000 && b4[b4.length-1] == 4000);
-        gp.bypass = false;
+        gp.bypass = false; gp.abMatch = true;
         // EQ bass boost raises low tone level vs flat
         LiveDsp.Engine eng2 = new LiveDsp.Engine(44100, 1);
         LiveDsp.Params ep = new LiveDsp.Params(); ep.eqOn = true;
@@ -644,10 +757,15 @@ public class TestMain {
         mp.masterOn = true; mp.masterGainDb = 12; mp.masterCeilingDb = -1;
         LiveDsp.Engine me = new LiveDsp.Engine(44100, 2);
         short[] mb = new short[8192];
-        for (int i = 0; i < mb.length; i++) mb[i] = 20000;
-        for (int k = 0; k < 5; k++) me.process(mb, 4096, mp);
+        for (int i = 0; i < 4096; i++) {
+            short v = (short) (20000 * Math.sin(2 * Math.PI * 440 * i / 44100.0));
+            mb[i * 2] = v; mb[i * 2 + 1] = v;
+        }
+        me.reset(mp);
+        me.process(mb, 4096, mp);
         int mPeak = 0; for (short v : mb) mPeak = Math.max(mPeak, Math.abs(v));
-        check("live master ceiling soft limit", mPeak <= 32767 && mPeak > 20000);
+        check("live master ceiling enforced peak=" + mPeak,
+                mPeak <= 29205 && mPeak > 20000);
         // Preset switch mid-stream: same engine, fx change takes effect
         LiveDsp.Params sp = new LiveDsp.Params(); sp.voiceFx = -1;
         LiveDsp.Engine se = new LiveDsp.Engine(44100, 1);
@@ -678,6 +796,728 @@ public class TestMain {
         for (int k = 0; k < 10; k++) ce.process(cb, 4096, cp);
         int cPeak = 0; for (short v : cb) cPeak = Math.max(cPeak, Math.abs(v));
         check("live comp+deess tames HF", cPeak < 28000);
+
+        // --- Group A fixes (v1.16 audit 1-30) ---
+        // 2/3/14/15/16: mastering preview = export, measured plan,
+        // target + ceiling both honoured, no normalize defeat.
+        {
+            double[][] cases = {
+                // amp, freq, bass, treb, target, ceil, comp, deEss
+                {800, 440, 2, 2, -14, -1, 0.5, 0.3},      // quiet
+                {30000, 440, 3, 2, -14, -1, 0.5, 0.3},    // loud
+                {20000, 8000, 0, 4, -13, -1.5, 0.8, 0.8}, // treble
+                {10000, 440, 0, 0, -24, -1, 0.5, 0.3},    // low target
+                {12000, 60, 4, 0, -12, -1, 0.65, 0.35},   // bass/punchy
+            };
+            for (int ci = 0; ci < cases.length; ci++) {
+                double[] c = cases[ci];
+                Pcm in = toneFreq(44100, 2, 2.0, (int) c[0], c[1]);
+                Pcm exp = AudioEngine.soundMastering(in, c[2], c[3], 1.1,
+                        c[4], c[5], c[6], c[7]);
+                AudioEngine.MasterPlan plan = AudioEngine.masteringPlan(
+                        in, c[2], c[3], 1.1, c[4], c[5], c[6], c[7]);
+                LiveDsp.Params pp = new LiveDsp.Params();
+                pp.masterOn = true;
+                pp.masterBassDb = c[2]; pp.masterTrebDb = c[3];
+                pp.masterWidth = 1.1; pp.masterCeilingDb = c[5];
+                pp.masterTargetDb = c[4];
+                pp.masterGainDb = plan.gainDb;
+                pp.masterCorrectionDb = plan.correctionDb;
+                pp.masterComp = c[6]; pp.masterDeEss = c[7];
+                LiveDsp.Engine pe = new LiveDsp.Engine(44100, 2);
+                pe.reset(pp);
+                short[] prevData = in.data.clone();
+                int frames = prevData.length / 2;
+                for (int off = 0; off < frames; off += 1024) {
+                    int n = Math.min(1024, frames - off);
+                    short[] blkA = Arrays.copyOfRange(prevData,
+                            off * 2, (off + n) * 2);
+                    pe.process(blkA, n, pp);
+                    System.arraycopy(blkA, 0, prevData, off * 2, n * 2);
+                }
+                Pcm prev = new Pcm(44100, 2, prevData);
+                double rmsDiff = Math.abs(AudioEngine.rmsDbfs(prev)
+                        - AudioEngine.rmsDbfs(exp));
+                check("A mastering parity case" + ci + " rmsDiff="
+                        + String.format("%.2f", rmsDiff), rmsDiff < 0.5);
+                check("A mastering ceiling case" + ci + " peak="
+                        + String.format("%.2f", AudioEngine.peakDbfs(exp)),
+                        AudioEngine.peakDbfs(exp) <= c[5] + 0.1
+                        && AudioEngine.peakDbfs(prev) <= c[5] + 0.1);
+                check("A mastering target case" + ci + " rms="
+                        + String.format("%.2f", AudioEngine.rmsDbfs(exp))
+                        + " target=" + c[4],
+                        Math.abs(AudioEngine.rmsDbfs(exp) - c[4]) < 1.5);
+            }
+            // Silence: no gain, stays silent.
+            Pcm sil = new Pcm(44100, 2, new short[88200]);
+            AudioEngine.MasterPlan silPlan = AudioEngine.masteringPlan(
+                    sil, 2, 2, 1.1, -11, -1, 0.5, 0.3);
+            check("A mastering silence plan gain 0", silPlan.gainDb == 0
+                    && maxAbs(AudioEngine.soundMastering(
+                            sil, 2, 2, 1.1, -11, -1, 0.5, 0.3)) == 0);
+            // First frames: gain primed, limiter ceiling from frame 1.
+            LiveDsp.Params fp = new LiveDsp.Params();
+            fp.masterOn = true; fp.masterGainDb = 18;
+            fp.masterCeilingDb = -1; fp.masterComp = 0;
+            fp.masterDeEss = 0;
+            LiveDsp.Engine fe = new LiveDsp.Engine(44100, 1);
+            fe.reset(fp);
+            short[] fb = new short[4096];
+            for (int i = 0; i < fb.length; i++)
+                fb[i] = (short) (20000 * Math.sin(2 * Math.PI * 440 * i / 44100.0));
+            fe.process(fb, 4096, fp);
+            int fPeak = 0;
+            for (short v : fb) fPeak = Math.max(fPeak, Math.abs(v));
+            check("A limiter ceiling first block peak=" + fPeak,
+                    fPeak <= 29205);
+            LiveDsp.Params gp2 = new LiveDsp.Params();
+            gp2.gainFactor = 0.1;
+            LiveDsp.Engine ge = new LiveDsp.Engine(44100, 1);
+            ge.reset(gp2);
+            short[] gb = new short[4410];
+            for (int i = 0; i < gb.length; i++)
+                gb[i] = (short) (10000 * Math.sin(2 * Math.PI * 440 * i / 44100.0));
+            ge.process(gb, 4410, gp2);
+            int gPeak = 0;
+            for (int i = 0; i < 441; i++)
+                gPeak = Math.max(gPeak, Math.abs(gb[i]));
+            check("A no first-50ms blast peak=" + gPeak, gPeak < 2000);
+        }
+        // 17: Auto analysis
+        {
+            AudioEngine.AiMaster aiSil = AudioEngine.aiAnalyze(
+                    new Pcm(44100, 2, new short[88200]));
+            check("A auto silence not Loud", aiSil.preset != 0
+                    && aiSil.targetDb == -14 && aiSil.bassDb == 0
+                    && aiSil.trebleDb == 0);
+            AudioEngine.AiMaster aiTreb = AudioEngine.aiAnalyze(
+                    toneFreq(44100, 2, 1.0, 12000, 10000));
+            check("A auto treble-heavy cuts treble preset=" + aiTreb.preset,
+                    aiTreb.trebleDb < 0 && aiTreb.preset == 1
+                    && aiTreb.deEss >= 0.7);
+            AudioEngine.AiMaster aiBass2 = AudioEngine.aiAnalyze(
+                    toneFreq(44100, 2, 1.0, 12000, 60));
+            check("A auto bass-heavy cuts bass", aiBass2.bassDb < 0);
+            check("A auto values on 0.5dB grid",
+                    Math.abs(aiTreb.bassDb * 2 - Math.round(aiTreb.bassDb * 2)) < 0.001
+                    && Math.abs(aiTreb.trebleDb * 2
+                            - Math.round(aiTreb.trebleDb * 2)) < 0.001);
+        }
+        // 27: noise preview matches export gate
+        {
+            int r = 44100;
+            short[] nd = new short[r * 2];
+            for (int i = 0; i < r; i++)
+                nd[i] = (short) (12000 * Math.sin(2 * Math.PI * 440 * i / r));
+            for (int i = r; i < r * 2; i++)
+                nd[i] = (short) ((i % 2 == 0) ? 300 : -300);
+            Pcm nin = new Pcm(r, 1, nd);
+            double thresh = AudioEngine.noiseGateThreshold(nin, 0.85);
+            check("A noise threshold measured " + (int) thresh, thresh > 0);
+            check("A noise quiet file gate bypass",
+                    AudioEngine.noiseGateThreshold(
+                            constPcm(44100, 1, 1.0, 50), 0.85) == -1);
+            Pcm nexp = AudioEngine.noiseClean(nin, 0.85);
+            LiveDsp.Params np2 = new LiveDsp.Params();
+            np2.noiseOn = true; np2.noiseStrength = 0.85;
+            np2.noiseThreshold = thresh;
+            LiveDsp.Engine ne2 = new LiveDsp.Engine(r, 1);
+            ne2.reset(np2);
+            short[] nprev = nd.clone();
+            for (int off = 0; off < nprev.length; off += 1024) {
+                int n = Math.min(1024, nprev.length - off);
+                short[] blkA = Arrays.copyOfRange(nprev, off, off + n);
+                ne2.process(blkA, n, np2);
+                System.arraycopy(blkA, 0, nprev, off, n);
+            }
+            double expTail = rmsFrom(nexp, r + r / 2);
+            double prevTail = rmsFrom(new Pcm(r, 1, nprev), r + r / 2);
+            double expHead = rmsFrom(nexp, r / 2);
+            double prevHead = rmsFrom(new Pcm(r, 1, nprev), r / 2);
+            check("A noise tail parity exp=" + (int) expTail
+                    + " prev=" + (int) prevTail,
+                    prevTail < 300 && prevTail < expTail * 2 + 20
+                    && expTail < prevTail * 2 + 20);
+            check("A noise head parity exp=" + (int) expHead
+                    + " prev=" + (int) prevHead,
+                    Math.abs(prevHead - expHead) < expHead * 0.25);
+        }
+        // 28: echo/reverb preview = export incl tail; strength 0 dry
+        {
+            check("A strength0 dry helpers", LiveDsp.robotMix(0) == 0
+                    && LiveDsp.echoWet(0) == 0
+                    && LiveDsp.echoTailSec(0) == 0
+                    && LiveDsp.reverbTailSec(0) == 0);
+            Pcm ein = tone(44100, 1, 0.5, 10000);
+            Pcm eexp = AudioEngine.echo(ein, 0.25,
+                    LiveDsp.echoFeedback(0.6), LiveDsp.echoWet(0.6));
+            LiveDsp.Params ep2 = new LiveDsp.Params();
+            ep2.voiceFx = 3; ep2.voiceStrength = 0.6;
+            LiveDsp.Engine ee = new LiveDsp.Engine(44100, 1);
+            ee.reset(ep2);
+            short[] eprev = new short[eexp.data.length];
+            System.arraycopy(ein.data, 0, eprev, 0, ein.data.length);
+            for (int off = 0; off < eprev.length; off += 1024) {
+                int n = Math.min(1024, eprev.length - off);
+                short[] blkA = Arrays.copyOfRange(eprev, off, off + n);
+                ee.process(blkA, n, ep2);
+                System.arraycopy(blkA, 0, eprev, off, n);
+            }
+            double eDiff = Math.abs(AudioEngine.rmsDbfs(new Pcm(44100, 1, eprev))
+                    - AudioEngine.rmsDbfs(eexp));
+            check("A echo parity rmsDiff=" + String.format("%.2f", eDiff),
+                    eDiff < 0.5);
+            Pcm rin = tone(44100, 2, 0.5, 10000);
+            Pcm rexp = AudioEngine.reverb(rin, 0.6);
+            LiveDsp.Params rp = new LiveDsp.Params();
+            rp.voiceFx = 4; rp.voiceStrength = 0.6;
+            LiveDsp.Engine re = new LiveDsp.Engine(44100, 2);
+            re.reset(rp);
+            short[] rprev = new short[rexp.data.length];
+            System.arraycopy(rin.data, 0, rprev, 0, rin.data.length);
+            int rframes = rprev.length / 2;
+            for (int off = 0; off < rframes; off += 1024) {
+                int n = Math.min(1024, rframes - off);
+                short[] blkA = Arrays.copyOfRange(rprev, off * 2, (off + n) * 2);
+                re.process(blkA, n, rp);
+                System.arraycopy(blkA, 0, rprev, off * 2, n * 2);
+            }
+            double rDiff = Math.abs(AudioEngine.rmsDbfs(new Pcm(44100, 2, rprev))
+                    - AudioEngine.rmsDbfs(rexp));
+            check("A reverb parity rmsDiff=" + String.format("%.2f", rDiff),
+                    rDiff < 0.5);
+            for (int fx = 2; fx <= 4; fx++) {
+                LiveDsp.Params zp = new LiveDsp.Params();
+                zp.voiceFx = fx; zp.voiceStrength = 0;
+                LiveDsp.Engine ze = new LiveDsp.Engine(44100, 1);
+                ze.reset(zp);
+                short[] zb = ein.data.clone();
+                ze.process(zb, zb.length, zp);
+                check("A voice fx" + fx + " strength0 dry",
+                        Arrays.equals(zb, ein.data));
+            }
+        }
+        // 29: volume range + soft limit
+        {
+            Pcm vin = tone(44100, 1, 0.5, 20000);
+            check("A volume 50% reduces",
+                    Math.abs(maxAbs(AudioEngine.gainSoftLimit(vin, 0.5))
+                            - 10000) <= 2);
+            Pcm v3 = AudioEngine.gainSoftLimit(vin, 3.0);
+            int flatTop = 0;
+            for (short v : v3.data) if (Math.abs(v) >= 32767) flatTop++;
+            check("A volume 300% soft peak=" + maxAbs(v3) + " flat=" + flatTop,
+                    maxAbs(v3) <= 32767 && maxAbs(v3) > 29000
+                    && flatTop < v3.data.length / 100);
+            check("A softLimit identity below knee",
+                    LiveDsp.softLimit(10000, 32767) == 10000
+                    && LiveDsp.softLimit(-10000, 32767) == -10000);
+            check("A softLimit never exceeds",
+                    Math.abs(LiveDsp.softLimit(1000000, 32767)) <= 32767);
+        }
+        // 30: A/B loudness-matched, click-free; exact dry unmatched
+        {
+            LiveDsp.Params bp = new LiveDsp.Params();
+            bp.eqOn = true; bp.eqDb = new double[]{12, 6, 0, 0, 0};
+            LiveDsp.Engine be = new LiveDsp.Engine(44100, 1);
+            be.reset(bp);
+            short[] bb = new short[44100];
+            for (int i = 0; i < bb.length; i++)
+                bb[i] = (short) (6000 * Math.sin(2 * Math.PI * 60 * i / 44100.0));
+            short[] wetB = bb.clone();
+            be.process(wetB, wetB.length, bp);
+            double wetRms = rmsFrom(new Pcm(44100, 1, wetB), 22050);
+            bp.bypass = true;
+            short[] dryB = bb.clone();
+            be.process(dryB, dryB.length, bp);
+            double dryRms = rmsFrom(new Pcm(44100, 1, dryB), 22050);
+            int maxJump = 0;
+            for (int i = 1; i < 4410; i++)
+                maxJump = Math.max(maxJump, Math.abs(dryB[i] - dryB[i - 1]));
+            check("A A/B matched wet=" + (int) wetRms + " dry=" + (int) dryRms,
+                    dryRms > wetRms * 0.6 && dryRms < wetRms * 1.6);
+            check("A A/B click-free jump=" + maxJump, maxJump < 3000);
+        }
+        // 4: normalize preview applies measured peak
+        {
+            LiveDsp.Params np3 = new LiveDsp.Params();
+            np3.normalizeOn = true; np3.measuredPeak = 4000;
+            LiveDsp.Engine ne3 = new LiveDsp.Engine(44100, 1);
+            ne3.reset(np3);
+            short[] nb = new short[44100];
+            for (int i = 0; i < nb.length; i++)
+                nb[i] = (short) (4000 * Math.sin(2 * Math.PI * 440 * i / 44100.0));
+            ne3.process(nb, nb.length, np3);
+            int nPeak = 0;
+            for (int i = 22050; i < nb.length; i++)
+                nPeak = Math.max(nPeak, Math.abs(nb[i]));
+            check("A normalize preview peak=" + nPeak,
+                    nPeak > 28000 && nPeak <= 32767);
+        }
+        // 6: decode cap lowered for 4 GB phones
+        check("A decode cap 15min", AudioEngine.MAX_DURATION_SEC == 900);
+
+
+        // ================= GROUP B (31-42) =================
+        // 31: Insert preview = true splice
+        {
+            double[] m1 = LiveDsp.insertMap(100, 400, 800, 200);
+            double[] m2 = LiveDsp.insertMap(500, 400, 800, 200);
+            double[] m3 = LiveDsp.insertMap(700, 400, 800, 200);
+            check("B31 insertMap splice", m1[0] == 0 && m1[1] == 100
+                    && m2[0] == 1 && m2[1] == 100
+                    && m3[0] == 0 && m3[1] == 500);
+            LiveDsp.Params ip = new LiveDsp.Params();
+            ip.insertMode = true; ip.insertAtSec = 0.5; ip.insertFadeSec = 0;
+            LivePreview iprev = new LivePreview(null,
+                    new Pcm[]{constPcm(8000, 1, 2.0, 1000),
+                            constPcm(8000, 1, 1.0, 5000)},
+                    new int[]{0, 1}, ip);
+            check("B31 insert preview duration adds",
+                    Math.abs(iprev.durationSec() - 3.0) < 0.001);
+            check("B31 insert preview regions",
+                    iprev.previewFrame(0.25)[0] == 1000
+                    && iprev.previewFrame(1.0)[0] == 5000
+                    && iprev.previewFrame(2.5)[0] == 1000);
+            ip.bypass = true;
+            check("B31 insert bypass = base only",
+                    Math.abs(iprev.durationSec() - 2.0) < 0.001
+                    && iprev.previewFrame(1.0)[0] == 1000);
+            ip.bypass = false; ip.insertFadeSec = 0.1;
+            check("B31 insert fade previewed",
+                    iprev.previewFrame(0.5)[0] < 100
+                    && iprev.previewFrame(1.0)[0] == 5000);
+        }
+        // 32: Multi muted excluded from preview duration/format
+        {
+            LiveDsp.Params bmp = new LiveDsp.Params();
+            bmp.trackMuted[1] = true;
+            LivePreview mprev = new LivePreview(null,
+                    new Pcm[]{constPcm(8000, 1, 1.0, 1000),
+                            constPcm(48000, 2, 3.0, 5000)},
+                    new int[]{0, 1}, bmp);
+            check("B32 muted excluded duration/format",
+                    Math.abs(mprev.durationSec() - 1.0) < 0.001
+                    && mprev.sampleRate() == 8000
+                    && mprev.channelCount() == 1);
+            check("B32 muted silent", mprev.previewFrame(0.5)[0] == 1000);
+            bmp.trackMuted[1] = false; // unmute live
+            check("B32 unmute extends duration",
+                    Math.abs(mprev.durationSec() - 3.0) < 0.001
+                    && mprev.previewFrame(2.0)[0] == 5000);
+        }
+        // 33: Merge crossfade clamped as export
+        {
+            double[][] tl = LiveDsp.sequenceTimeline(
+                    new int[]{8000, 16000}, 40000);
+            check("B33 crossfade clamped to shorter",
+                    tl[1][1] == 8000 && tl[0][1] == 0);
+            Pcm[] parts = {constPcm(8000, 1, 1.0, 1000),
+                    constPcm(8000, 1, 0.2, 2000),
+                    constPcm(8000, 1, 1.0, 3000)};
+            Pcm mergedB = AudioEngine.concatMany(parts, 5.0);
+            LiveDsp.Params bsp = new LiveDsp.Params();
+            bsp.sequence = true; bsp.seqCrossfadeSec = 5.0;
+            LivePreview sprev = new LivePreview(null, parts,
+                    new int[]{0, 1, 2}, bsp);
+            check("B33 preview duration = export",
+                    Math.abs(sprev.durationSec()
+                            - mergedB.durationSec()) < 0.001);
+            double gsum = 0;
+            double[] offs = LiveDsp.sequenceTimeline(
+                    new int[]{8000, 1600, 8000}, 40000)[0];
+            double[] ovs = LiveDsp.sequenceTimeline(
+                    new int[]{8000, 1600, 8000}, 40000)[1];
+            for (int t = 0; t < 3; t++)
+                gsum += LiveDsp.sequenceGain(t, 7000, offs, ovs);
+            check("B33 overlap gains sum ~1 (" + gsum + ")",
+                    Math.abs(gsum - 1.0) < 0.01);
+        }
+        // 34: no clipping before normalize in Mix/EQ
+        {
+            Pcm loudMix = AudioEngine.mix(tone(8000, 1, 0.5, 30000),
+                    tone(8000, 1, 0.5, 30000), 1, 1);
+            int bflat = 0;
+            for (short v : loudMix.data) if (Math.abs(v) >= 32767) bflat++;
+            check("B34 mix soft peak=" + maxAbs(loudMix) + " bflat=" + bflat,
+                    maxAbs(loudMix) < 32767 && bflat == 0);
+            Pcm normMix = AudioEngine.normalize(loudMix, 0.95);
+            check("B34 normalize after mix peak",
+                    Math.abs(maxAbs(normMix) - 31128) <= 2);
+            Pcm eqLoud = AudioEngine.equalizer(toneFreq(44100, 1, 0.5, 28000, 60),
+                    new double[]{12, 12, 0, 0, 0});
+            int beqFlat = 0;
+            for (short v : eqLoud.data) if (Math.abs(v) >= 32767) beqFlat++;
+            check("B34 EQ soft peak=" + maxAbs(eqLoud) + " bflat=" + beqFlat,
+                    maxAbs(eqLoud) <= 32767 && beqFlat < eqLoud.data.length / 100);
+            // Preview normalize peak measured post-EQ, not dry.
+            LiveDsp.Params bep = new LiveDsp.Params();
+            bep.eqOn = true; bep.eqDb = new double[]{12, 0, 0, 0, 0};
+            bep.normalizeOn = true;
+            Pcm bassIn = toneFreq(44100, 1, 0.5, 10000, 60);
+            LivePreview eprev = new LivePreview(null,
+                    new Pcm[]{bassIn}, new int[]{0}, bep);
+            check("B34 preview peak post-EQ " + (int) bep.measuredPeak,
+                    bep.measuredPeak > 15000);
+        }
+        // 35: best format, not first-track downgrade
+        {
+            Pcm lo = constPcm(8000, 1, 1.0, 1000);
+            Pcm hi = constPcm(48000, 2, 1.0, 1000);
+            check("B35 concat best", AudioEngine.concat(lo, hi).sampleRate == 48000
+                    && AudioEngine.concat(lo, hi).channels == 2);
+            check("B35 mix best", AudioEngine.mix(lo, hi, 1, 1).sampleRate == 48000
+                    && AudioEngine.mix(lo, hi, 1, 1).channels == 2);
+            check("B35 insert best", AudioEngine.insert(lo, hi, 0.5).sampleRate == 48000
+                    && AudioEngine.insert(lo, hi, 0.5).channels == 2);
+            check("B35 mixMany best", AudioEngine.mixMany(
+                    new Pcm[]{lo, hi}, new double[]{1, 1}).sampleRate == 48000);
+            check("B35 concatMany best", AudioEngine.concatMany(
+                    new Pcm[]{lo, hi}, 0).channels == 2);
+            check("B35 mono+mono stays mono", AudioEngine.concat(lo, lo).channels == 1);
+            int[] memFmt = AudioEngine.bestFormat(new Pcm[]{hi}, 600);
+            check("B35 memory stepdown " + memFmt[0], memFmt[0] == 32000);
+            LivePreview fprev = new LivePreview(null, new Pcm[]{lo, hi},
+                    new int[]{0, 1}, new LiveDsp.Params());
+            check("B35 preview best format", fprev.sampleRate() == 48000
+                    && fprev.channelCount() == 2);
+        }
+        // 36: noise + normalize does not re-amplify hiss
+        {
+            Pcm hiss = tone(44100, 1, 1.0, 100);
+            Pcm bcleaned = AudioEngine.noiseCleanNormalize(hiss, 0.5, 0.95);
+            check("B36 quiet hiss capped peak=" + maxAbs(bcleaned),
+                    maxAbs(bcleaned) <= 220);
+            check("B36 normalizeCapped",
+                    maxAbs(AudioEngine.normalizeCapped(
+                            constPcm(8000, 1, 0.1, 100), 0.95, 2.0)) == 200);
+            LiveDsp.Params bnp = new LiveDsp.Params();
+            bnp.noiseOn = true; bnp.normalizeOn = true;
+            LivePreview nprev = new LivePreview(null, new Pcm[]{hiss},
+                    new int[]{0}, bnp);
+            check("B36 preview cap +6dB hiss", bnp.normalizeMaxGain == 2.0);
+        }
+        // 37: slider steps never truncate tail
+        {
+            check("B37 sliderSteps ceil", LiveDsp.sliderSteps(3.141) == 32
+                    && LiveDsp.sliderSteps(3.1) == 31
+                    && LiveDsp.sliderSteps(0) == 1);
+            Pcm tail = constPcm(8000, 1, 3.141, 1000);
+            double end = LiveDsp.sliderSteps(tail.durationSec()) / 10.0;
+            check("B37 trim to slider end keeps tail",
+                    AudioEngine.trim(tail, 0, end).data.length == tail.data.length);
+            check("B37 unknown cap generous", AudioEngine.MAX_DURATION_SEC == 900);
+        }
+        // 38: split naming / fade clamp / cleanup
+        {
+            check("B38 strip only final ext",
+                    OutputNames.stripExtension("a.mp3.mp3", ".mp3").equals("a.mp3")
+                    && OutputNames.stripExtension("a.MP3", ".mp3").equals("a"));
+            Pcm piece = constPcm(8000, 1, 0.06, 10000);
+            double fs = Math.min(0.05, piece.durationSec() / 2);
+            Pcm fadedPiece = AudioEngine.fade(piece, fs, fs);
+            check("B38 fade clamped to piece",
+                    fadedPiece.data[fadedPiece.data.length / 2] > 9000);
+        }
+        // 39: convert anti-alias + >2ch downmix + forced preview
+        {
+            Pcm aliasIn = toneFreq(48000, 1, 0.5, 10000, 20000);
+            Pcm down = AudioEngine.resample(aliasIn, 16000, 1);
+            double rms = rmsFrom(down, 1000);
+            check("B39 anti-aliased downsample rms=" + (int) rms, rms < 2500);
+            short[] center = new short[6 * 100];
+            short[] lfe = new short[6 * 100];
+            short[] surrL = new short[6 * 100];
+            for (int i = 0; i < 100; i++) {
+                center[i * 6 + 2] = 10000;
+                lfe[i * 6 + 3] = 10000;
+                surrL[i * 6 + 4] = 10000;
+            }
+            Pcm cDown = AudioEngine.resample(new Pcm(48000, 6, center), 48000, 2);
+            Pcm lDown = AudioEngine.resample(new Pcm(48000, 6, lfe), 48000, 2);
+            Pcm sDown = AudioEngine.resample(new Pcm(48000, 6, surrL), 48000, 2);
+            check("B39 center to both", Math.abs(cDown.data[0] - 7070) <= 2
+                    && Math.abs(cDown.data[1] - 7070) <= 2);
+            check("B39 LFE included", lDown.data[0] == 5000 && lDown.data[1] == 5000);
+            check("B39 surround left only", Math.abs(sDown.data[0] - 7070) <= 2
+                    && sDown.data[1] == 0);
+            LiveDsp.Params bcp = new LiveDsp.Params();
+            bcp.forceRate = 16000; bcp.forceChannels = 1;
+            LivePreview cprev = new LivePreview(null,
+                    new Pcm[]{tone(48000, 2, 0.5, 5000)},
+                    new int[]{0}, bcp);
+            check("B39 preview = converted format",
+                    cprev.sampleRate() == 16000 && cprev.channelCount() == 1);
+        }
+        // 40: naming Khmer/long/unique/atomic
+        {
+            String kh = OutputNames.sanitize("បទចម្រៀងខ្ញុំ", ".mp3");
+            check("B40 Khmer name preserved", kh.equals("បទចម្រៀងខ្ញុំ.mp3"));
+            check("B40 illegal chars only",
+                    OutputNames.sanitize("a/b:c*d", ".wav").equals("a_b_c_d.wav"));
+            StringBuilder longName = new StringBuilder();
+            for (int i = 0; i < 200; i++) longName.append("ក");
+            String truncated = OutputNames.sanitize(longName.toString(), ".mp3");
+            check("B40 long name truncated bytes="
+                    + truncated.getBytes("UTF-8").length,
+                    truncated.getBytes("UTF-8").length <= 180
+                    && truncated.endsWith(".mp3"));
+            java.io.File dir = java.nio.file.Files.createTempDirectory(
+                    "ae-names").toFile();
+            java.io.File target = new java.io.File(dir, "song.mp3");
+            java.nio.file.Files.write(target.toPath(), new byte[]{1, 2, 3});
+            java.io.File written = OutputNames.writeUnique(target,
+                    new OutputNames.Writer() {
+                @Override public void write(java.io.File temp) throws Exception {
+                    java.nio.file.Files.write(temp.toPath(), new byte[]{9});
+                }
+            });
+            check("B40 no silent overwrite",
+                    written.getName().equals("song (2).mp3")
+                    && target.length() == 3 && written.length() == 1);
+            boolean threwB = false;
+            try {
+                OutputNames.writeUnique(target, new OutputNames.Writer() {
+                    @Override public void write(java.io.File temp) throws Exception {
+                        java.nio.file.Files.write(temp.toPath(), new byte[]{7, 7});
+                        throw new Exception("boom");
+                    }
+                });
+            } catch (Exception e) { threwB = true; }
+            check("B40 failed write keeps previous good",
+                    threwB && target.length() == 3
+                    && dir.list().length == 2);
+        }
+        // 41: per-tool slot isolation
+        {
+            ToolFiles<String> tf = new ToolFiles<String>();
+            tf.open("merge", false).add("a.mp3");
+            tf.open("merge", true).add("b.mp3");
+            java.util.List<String> mixSlots = tf.open("mix", false);
+            check("B41 no leak across tools", mixSlots.isEmpty()
+                    && tf.slotsFor("merge").size() == 2);
+            mixSlots.add("c.mp3");
+            check("B41 keepFiles honoured",
+                    tf.open("mix", true).size() == 1
+                    && tf.open("mix", false).isEmpty()
+                    && tf.slotsFor("merge").size() == 2);
+        }
+        // 42: MP3 bitrate truthful + EQ above Nyquist
+        {
+            check("B42 bitrate by rate", Mp3Encoder.bitrateForRate(44100) == 192
+                    && Mp3Encoder.bitrateForRate(16000) == 160
+                    && Mp3Encoder.bitrateForRate(8000) == 64);
+            check("B42 22k stereo upsampled for 192k",
+                    Mp3Encoder.outputRateFor(22050, 2) == 32000
+                    && Mp3Encoder.bitrateForRate(
+                            Mp3Encoder.outputRateFor(22050, 2)) == 192);
+            check("B42 exotic rates standardised",
+                    Mp3Encoder.outputRateFor(40000, 2) == 44100
+                    && Mp3Encoder.outputRateFor(96000, 2) == 48000
+                    && Mp3Encoder.outputRateFor(4000, 1) == 8000);
+            Pcm lowRate = tone(8000, 1, 0.5, 10000);
+            Pcm eqSkip = AudioEngine.equalizer(lowRate,
+                    new double[]{0, 0, 0, 0, 12});
+            check("B42 EQ 14k skipped at 8k rate",
+                    Arrays.equals(eqSkip.data, lowRate.data));
+            LiveDsp.Params lp42 = new LiveDsp.Params();
+            lp42.eqOn = true; lp42.eqDb = new double[]{0, 0, 0, 0, 12};
+            LiveDsp.Engine e42 = new LiveDsp.Engine(8000, 1);
+            e42.reset(lp42);
+            short[] buf42 = lowRate.data.clone();
+            e42.process(buf42, buf42.length, lp42);
+            check("B42 preview EQ 14k skipped at 8k",
+                    Arrays.equals(buf42, lowRate.data));
+        }
+
+
+        // ---- Group D (55-70): files/recorder/TTS/STT/video ----
+        // 60 TTS chunking + truthful percent
+        {
+            StringBuilder sbD = new StringBuilder();
+            for (int i = 0; i < 200; i++) sbD.append("Hello world. ");
+            java.util.List<String> chunks =
+                    FileLogic.chunkText(sbD.toString(), 500);
+            boolean ok = chunks.size() > 1;
+            StringBuilder joined = new StringBuilder();
+            for (String c : chunks) {
+                ok = ok && c.length() <= 500 && !c.isEmpty();
+                joined.append(c).append(' ');
+            }
+            check("D60 tts chunks bounded", ok);
+            check("D60 tts chunks keep words",
+                    joined.toString().trim().split(" ").length == 400);
+            check("D60 tts hard split long word",
+                    FileLogic.chunkText(
+                            new String(new char[1000]).replace('\0', 'a'),
+                            300).size() == 4);
+            check("D60 tts empty", FileLogic.chunkText("  ", 100).isEmpty()
+                    && FileLogic.chunkText(null, 100).isEmpty());
+            check("D60 tts percent truthful",
+                    FileLogic.ttsPercent(0) == 25
+                    && FileLogic.ttsPercent(
+                            FileLogic.ttsProgress(100)) == 100
+                    && FileLogic.ttsPercent(9999) == 200
+                    && FileLogic.ttsProgress(0) == 0);
+        }
+        // 56/70 sample size + EXIF mirror + GIF
+        {
+            check("D56 50MP preview downsampled",
+                    FileLogic.sampleSizeFor(8000, 6000, 720) == 8
+                    && 8000 / 8 < 1440);
+            check("D56 small image untouched",
+                    FileLogic.sampleSizeFor(600, 400, 720) == 1);
+            check("D70 exif mirror orientations",
+                    FileLogic.exifTransform(2)[1] == 1
+                    && FileLogic.exifTransform(4)[0] == 180
+                    && FileLogic.exifTransform(4)[1] == 1
+                    && FileLogic.exifTransform(5)[0] == 90
+                    && FileLogic.exifTransform(5)[1] == 1
+                    && FileLogic.exifTransform(7)[0] == 270
+                    && FileLogic.exifTransform(7)[1] == 1
+                    && FileLogic.exifTransform(6)[0] == 90
+                    && FileLogic.exifTransform(6)[1] == 0
+                    && FileLogic.exifTransform(1)[0] == 0);
+            check("D70 gif detected",
+                    FileLogic.isGif("image/gif", null)
+                    && FileLogic.isGif(null, "a.GIF")
+                    && !FileLogic.isGif("image/png", "a.png"));
+        }
+        // 55/59/62 temp + recording rules
+        {
+            check("D59 temp files marked",
+                    FileLogic.isTempFile(".tmp-123.part")
+                    && FileLogic.isTempFile("tts-tmp-1-0.wav")
+                    && FileLogic.isTempFile("rec-2026.part.m4a")
+                    && !FileLogic.isTempFile("rec-2026.m4a")
+                    && !FileLogic.isTempFile("song.mp3"));
+            check("D55 recording part/final names",
+                    FileLogic.recordingPartName("rec-1.m4a")
+                            .equals("rec-1.part.m4a")
+                    && FileLogic.recordingFinalName("rec-1.part.m4a")
+                            .equals("rec-1.m4a"));
+            check("D62 recording usable gate",
+                    FileLogic.recordingUsable(100000, 5000)
+                    && !FileLogic.recordingUsable(100, 5000)
+                    && !FileLogic.recordingUsable(100000, 100));
+            check("D62 recording stop reasons",
+                    FileLogic.recordingStopReason(1000, 1L << 30) == 0
+                    && FileLogic.recordingStopReason(
+                            FileLogic.MAX_RECORD_MS, 1L << 30) == 1
+                    && FileLogic.recordingStopReason(1000, 100) == 2
+                    && !FileLogic.canStartRecording(100)
+                    && FileLogic.canStartRecording(1L << 30));
+        }
+        // 61 STT errors + txt collection
+        {
+            check("D61 stt error kinds",
+                    FileLogic.sttErrorKind(9) == FileLogic.STT_PERMISSION
+                    && FileLogic.sttErrorKind(2) == FileLogic.STT_NETWORK
+                    && FileLogic.sttErrorKind(1) == FileLogic.STT_NETWORK
+                    && FileLogic.sttErrorKind(12) == FileLogic.STT_LANGUAGE
+                    && FileLogic.sttErrorKind(13) == FileLogic.STT_LANGUAGE
+                    && FileLogic.sttErrorKind(7) == FileLogic.STT_NO_MATCH
+                    && FileLogic.sttErrorKind(6) == FileLogic.STT_TIMEOUT
+                    && FileLogic.sttErrorKind(8) == FileLogic.STT_BUSY
+                    && FileLogic.sttErrorKind(3) == FileLogic.STT_MIC
+                    && FileLogic.sttErrorKind(4) == FileLogic.STT_OTHER);
+            check("D61 txt to downloads",
+                    FileLogic.mediaCollectionFor("a.txt")
+                            == FileLogic.COLLECTION_DOWNLOADS
+                    && FileLogic.mediaCollectionFor("a.mp4")
+                            == FileLogic.COLLECTION_VIDEO
+                    && FileLogic.mediaCollectionFor("a.mp3")
+                            == FileLogic.COLLECTION_AUDIO
+                    && FileLogic.mimeForName("a.txt")
+                            .equals("text/plain"));
+        }
+        // 59 job completion + autoplay gate
+        {
+            check("D59 job completion routing",
+                    FileLogic.jobCompletion(true, false)
+                            == FileLogic.JOB_DIALOG
+                    && FileLogic.jobCompletion(false, false)
+                            == FileLogic.JOB_TOAST
+                    && FileLogic.jobCompletion(true, true)
+                            == FileLogic.JOB_SILENT);
+            check("D59 txt/mp4 never autoplay",
+                    FileLogic.shouldAutoplay("a.mp3")
+                    && FileLogic.shouldAutoplay("a.wav")
+                    && !FileLogic.shouldAutoplay("a.txt")
+                    && !FileLogic.shouldAutoplay("a.mp4"));
+        }
+        // 65 range clamp + PCM encodings
+        {
+            double[] r = FileLogic.clampRange(-5, 999, 60);
+            check("D65 range clamped", r[0] == 0 && r[1] == 60);
+            double[] r2 = FileLogic.clampRange(50, 40, 60);
+            check("D65 range empty when end<start", r2[1] == r2[0]);
+            check("D65 pcm bytes per sample",
+                    FileLogic.pcmBytesPerSample(2) == 2
+                    && FileLogic.pcmBytesPerSample(3) == 1
+                    && FileLogic.pcmBytesPerSample(4) == 4
+                    && FileLogic.pcmBytesPerSample(21) == 3
+                    && FileLogic.pcmBytesPerSample(22) == 4
+                    && FileLogic.pcmBytesPerSample(99) == -1);
+            check("D65 24/32/8-bit conversion",
+                    FileLogic.pcmSampleToShort(21, 0x7FFFFF) == 32767
+                    && FileLogic.pcmSampleToShort(21, -0x800000) == -32768
+                    && FileLogic.pcmSampleToShort(22, Integer.MAX_VALUE)
+                            == 32767
+                    && FileLogic.pcmSampleToShort(3, 255) == 32512
+                    && FileLogic.pcmSampleToShort(3, 128) == 0);
+        }
+        // 70 new strings complete x10
+        {
+            String[] newKeys = {
+                "GIF: ប្រើរូបដំបូងតែប៉ុណ្ណោះ",
+                "ឯកសារទាំងអស់", "រក្សាទុកទៅ...",
+                "ឯកសារនៅក្នុង Outputs។ លុបកម្មវិធី = លុបឯកសារ។",
+                "បើក Settings", "សាកម្តងទៀត"};
+            boolean ok = true;
+            for (String k : newKeys) {
+                for (int lang = 0; lang < 10; lang++) {
+                    String v = Strings.tIn(lang, k);
+                    if (v == null || v.isEmpty()) ok = false;
+                    if (lang != 0 && v.equals(k)) ok = false;
+                }
+            }
+            check("D70 new strings x10", ok);
+        }
+
+        // 10 Play App Signing cert: known pass, unknown warn-only
+        {
+            String upload = Security.expectedCertSha256();
+            String play = "ab".repeat(32);
+            check("I10 upload cert known",
+                    Security.certStatus(upload, "")
+                            == Security.CERT_KNOWN
+                    && Security.certMatches(upload));
+            check("I10 configured Play cert known (case/colons)",
+                    Security.certStatus(
+                            play.toUpperCase(java.util.Locale.US), play)
+                            == Security.CERT_KNOWN);
+            check("I10 unknown cert warns, not known",
+                    Security.certStatus("cd".repeat(32), play)
+                            == Security.CERT_UNKNOWN
+                    && !Security.certMatches("cd".repeat(32)));
+            check("I10 empty Play placeholder never matches",
+                    Security.PLAY_SIGNING_CERT_SHA256.isEmpty()
+                    && Security.certStatus("", "")
+                            == Security.CERT_UNKNOWN
+                    && Security.certStatus(null, null)
+                            == Security.CERT_UNKNOWN
+                    && Security.certStatus(play, "")
+                            == Security.CERT_UNKNOWN);
+            boolean ok = true;
+            for (int lang = 0; lang < 10; lang++) {
+                String v = Strings.tIn(lang, "កម្មវិធីនេះមានហត្ថលេខាដែលមិនស្គាល់។ បើអ្នកទាញយកពី Play Store ឬពី Lyly វាមិនអីទេ តែបើមកពីកន្លែងផ្សេង សូមប្រយ័ត្ន។");
+                if (v == null || v.isEmpty()) ok = false;
+                if (lang != 0 && v.equals("កម្មវិធីនេះមានហត្ថលេខាដែលមិនស្គាល់។ បើអ្នកទាញយកពី Play Store ឬពី Lyly វាមិនអីទេ តែបើមកពីកន្លែងផ្សេង សូមប្រយ័ត្ន។")) ok = false;
+            }
+            check("I10 unknown-cert string x10", ok);
+        }
 
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);

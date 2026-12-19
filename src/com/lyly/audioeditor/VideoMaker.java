@@ -584,17 +584,17 @@ public class VideoMaker {
             throw new Exception(Strings.t("ឯកសារនេះមិនមែនជារូបភាពដែលគាំទ្រទេ។"));
         }
 
-        int sampleSize = 1;
-        int longSide = Math.max(bounds.outWidth, bounds.outHeight);
         // Decode at least as large as the output's long side, so an
-        // explicit 1080p target is not built from a 720p decode.
+        // explicit 1080p target is not built from a 720p decode,
+        // but never full-size: a 50 MP photo is downsampled first.
+        // GIF: BitmapFactory decodes the first frame only; the
+        // screen labels this honestly.
         int decodeLongSide = exactSize
                 ? Math.max(clampTargetDimension(targetWidth),
                         clampTargetDimension(targetHeight))
                 : MAX_LONG_SIDE;
-        while (longSide / (sampleSize * 2) >= decodeLongSide) {
-            sampleSize *= 2;
-        }
+        int sampleSize = FileLogic.sampleSizeFor(
+                bounds.outWidth, bounds.outHeight, decodeLongSide);
 
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inSampleSize = sampleSize;
@@ -707,7 +707,7 @@ public class VideoMaker {
         return even;
     }
 
-    /** Rotates the bitmap per EXIF orientation; best-effort. */
+    /** Applies EXIF orientation (rotate + mirror); best-effort. */
     private static Bitmap applyExifRotation(Context ctx, Uri uri, Bitmap bitmap) {
         InputStream in = null;
         try {
@@ -718,22 +718,13 @@ public class VideoMaker {
             ExifInterface exif = new ExifInterface(in);
             int orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION,
                     ExifInterface.ORIENTATION_NORMAL);
-            int degrees;
-            switch (orientation) {
-                case ExifInterface.ORIENTATION_ROTATE_90:
-                    degrees = 90;
-                    break;
-                case ExifInterface.ORIENTATION_ROTATE_180:
-                    degrees = 180;
-                    break;
-                case ExifInterface.ORIENTATION_ROTATE_270:
-                    degrees = 270;
-                    break;
-                default:
-                    return bitmap;
-            }
+            // All 8 orientations, including mirrored (2,4,5,7):
+            // rotate-only left those images mirrored.
+            int[] tr = FileLogic.exifTransform(orientation);
+            if (tr[0] == 0 && tr[1] == 0) return bitmap;
             Matrix matrix = new Matrix();
-            matrix.postRotate(degrees);
+            matrix.postRotate(tr[0]);
+            if (tr[1] == 1) matrix.postScale(-1f, 1f);
             Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0,
                     bitmap.getWidth(), bitmap.getHeight(), matrix, true);
             if (rotated != bitmap) {
