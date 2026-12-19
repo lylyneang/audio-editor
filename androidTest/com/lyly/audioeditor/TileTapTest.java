@@ -148,7 +148,19 @@ public class TileTapTest {
                         Security.proTag(until, "test@example.com"))
                 .commit();
         UiObject2 tile = device.wait(
-                Until.findObject(By.desc("Speech to Text")), 20000);
+                Until.findObject(By.desc("Trim")), 20000);
+        assertNotNull("Home did not open", tile);
+        tile = null;
+        for (int i = 0; i < 8 && tile == null; i++) {
+            tile = device.findObject(By.desc("Speech to Text"));
+            if (tile == null) {
+                device.swipe(device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() * 3 / 4,
+                        device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() / 4, 20);
+                device.waitForIdle(800);
+            }
+        }
         assertNotNull("Speech to Text tile not found", tile);
         for (int i = 0; i < 6; i++) {
             android.graphics.Rect b = tile.getVisibleBounds();
