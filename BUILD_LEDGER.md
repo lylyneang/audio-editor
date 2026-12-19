@@ -309,3 +309,32 @@ GitHub Actions run 50015816752 success, commit 57b868db.
 Verified in APK dex: Sound Mastering present; AI Mastering /
 working-panel / waveform strings absent; test IDs present,
 real IDs absent. NOT phone-tested (no Vivo Y21 here).
+| 2026-12-19 | AudioEditor-v1.17-code18-20261219.apk | 6532813 | 06126e5e5229a7f9b807b282d050d935e066c9fa5dd4389f843f1d161edc2804 | com.lyly.audioeditor | 1.17 (code 18) | Same keystore/cert as v1.12+ (5b7ae69e...8bc32b) — installs over v1.12+, no uninstall |
+
+v1.17 (Lyly: fix all 70 audit issues, then Build once;
+PRO = no ads only, all features free): groups A-D fixes +
+integration. Play blockers cleared: targetSdk/compileSdk 36
+(AGP 8.13.2, Gradle 8.13, CI installs android-36 platform +
+build-tools 36), Play Billing 8.3.0 (PendingPurchasesParams,
+auto-reconnection, QueryProductDetailsResult), AdMob 25.5.0,
+UMP 4.0.0. Signing-cert check no longer bricks Play App
+Signing builds: upload cert or configured
+Security.PLAY_SIGNING_CERT_SHA256 (still empty — fill from
+Play Console App integrity) pass silently; unknown cert
+warns once and app stays usable. TEST AdMob IDs in this
+build (safe to tap, no earnings; real IDs only in AdsConfig
+comment for release restore). JVM tests 362/362 (357 + 5
+cert/string), strings 577 keys x 10 languages complete,
+no working-panel / waveform / AI Mastering strings in
+source or dex; Sound Mastering + test IDs verified in dex,
+real IDs absent. GitHub Actions run 50508354029 success,
+commits c1d04fa0 + 55b089ef; APK/AAB delivered as release
+v1.17-code18 assets because the account Actions artifact
+storage quota is full (old audio-editor artifacts deleted;
+tienlen/n-zone artifacts untouched). AAB beside APK:
+AudioEditor-v1.17-code18-20261219.aab, 6215456 bytes,
+sha256 dd708c41b22e93c77b29e4bc97f7b9227b4a27aa35d740abc490949a290d923d.
+Verified locally: aapt2 package/versionCode18/versionName
+1.17/targetSdk36/compileSdk36, apksigner cert identical to
+v1.16, native libmp3enc.so arm64 present. NOT phone-tested
+— install once and check on the phone (see handoff list).
