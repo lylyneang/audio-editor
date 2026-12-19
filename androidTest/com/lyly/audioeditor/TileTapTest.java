@@ -12,6 +12,7 @@ import androidx.test.uiautomator.UiObject2;
 import androidx.test.uiautomator.Until;
 
 import org.junit.Before;
+import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -71,5 +72,31 @@ public class TileTapTest {
             proof = device.findObject(By.textContains("Trim"));
         }
         assertNotNull("Work screen content not found", proof);
+    }
+
+    @Test
+    public void mergePickButtonVisibleAndOpensPicker() {
+        UiObject2 tile = device.wait(
+                Until.findObject(By.desc("Merge")), 20000);
+        assertNotNull("Merge tile not found on home", tile);
+        tile.click();
+        // v1.21 regression: Merge pick buttons shipped with
+        // empty text (invisible). Two visible Choose buttons
+        // must exist, and tapping one must open the picker.
+        UiObject2 choose = device.wait(
+                Until.findObject(By.text("Choose")), 10000);
+        assertNotNull("Merge Choose button not visible", choose);
+        List<UiObject2> all = device.findObjects(By.text("Choose"));
+        assertTrue("Expected 2 Merge Choose buttons, got "
+                + all.size(), all.size() >= 2);
+        choose.click();
+        boolean picker = device.wait(Until.hasObject(
+                By.pkg("com.android.documentsui")), 10000);
+        if (!picker) {
+            picker = device.wait(Until.hasObject(
+                    By.textContains("audio")), 5000);
+        }
+        assertTrue("File picker did not open from Merge", picker);
+        device.pressBack();
     }
 }

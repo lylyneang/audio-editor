@@ -654,7 +654,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.20");
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.21");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -5409,13 +5409,32 @@ public class MainActivity extends Activity {
             if (fileAt(i) != null) {
                 requestFileName(fileAt(i), nm, (i + 1) + ". ");
             }
-            row.addView(nm, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            row.addView(smallBtn("", T("ជ្រើសឯកសារទី ") + (i + 1), new View.OnClickListener() {
+            // v1.21: the whole name row is the pick target too,
+            // and the pick button MUST have visible text. It
+            // shipped with empty text + transparent background
+            // (invisible), so Merge songs could not be picked.
+            nm.setClickable(true);
+            nm.setContentDescription(T("ជ្រើសឯកសារទី ") + (i + 1));
+            nm.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     pendingPickSlot = slot;
                     pickFile("audio/*", T("ជ្រើសឯកសារសម្លេង"));
                 }
-            }));
+            });
+            row.addView(nm, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button pickBtn = smallBtn(T("ជ្រើស"), T("ជ្រើសឯកសារទី ") + (i + 1), new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    pendingPickSlot = slot;
+                    pickFile("audio/*", T("ជ្រើសឯកសារសម្លេង"));
+                }
+            });
+            pickBtn.setContentDescription(T("ជ្រើសឯកសារទី ") + (i + 1));
+            GradientDrawable pickBg = new GradientDrawable();
+            pickBg.setColor(PANEL2);
+            pickBg.setCornerRadius(dp(10));
+            pickBg.setStroke(dp(1), CYAN);
+            pickBtn.setBackground(pickBg);
+            row.addView(pickBtn);
             row.addView(smallBtn("↑", T("រំកិលឡើង"), new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     if (slot > 0) {

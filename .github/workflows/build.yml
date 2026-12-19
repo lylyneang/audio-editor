@@ -68,10 +68,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp build/outputs/apk/release/*.apk AudioEditor-v1.20-code21-20261220.apk
-          cp build/outputs/bundle/release/*.aab AudioEditor-v1.20-code21-20261220.aab
-          ls -l AudioEditor-v1.20-code21-20261220.apk AudioEditor-v1.20-code21-20261220.aab
-          gh release create v1.20-code21 AudioEditor-v1.20-code21-20261220.apk AudioEditor-v1.20-code21-20261220.aab --title "Audio Editor v1.20 code21" --notes "TEST AdMob IDs. v1.20: fix work screens not opening (ads/billing init once per process, no ads work on tile tap, build screen before swap, version shown v1.20). Emulator tile-tap test API 30." || gh release upload v1.20-code21 AudioEditor-v1.20-code21-20261220.apk AudioEditor-v1.20-code21-20261220.aab --clobber
+          cp build/outputs/apk/release/*.apk AudioEditor-v1.21-code22-20261220.apk
+          cp build/outputs/bundle/release/*.aab AudioEditor-v1.21-code22-20261220.aab
+          ls -l AudioEditor-v1.21-code22-20261220.apk AudioEditor-v1.21-code22-20261220.aab
+          gh release create v1.21-code22 AudioEditor-v1.21-code22-20261220.apk AudioEditor-v1.21-code22-20261220.aab --title "Audio Editor v1.21 code22" --notes "TEST AdMob IDs. v1.21: Merge pick button was invisible (empty text); now visible Choose button + name row tappable. Emulator test API 30 opens Merge and the file picker." || gh release upload v1.21-code22 AudioEditor-v1.21-code22-20261220.apk AudioEditor-v1.21-code22-20261220.aab --clobber
 
   tile-tap-test:
     runs-on: ubuntu-latest
