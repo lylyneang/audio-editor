@@ -209,15 +209,25 @@ public final class AdsManager {
         if (banner == null) {
             banner = new AdView(activity);
             banner.setAdUnitId(AdsConfig.BANNER_UNIT_ID);
-            banner.setAdSize(adaptiveSize());
+            banner.setAdSize(AdSize.BANNER); // fixed 320x50
             banner.setAdListener(new com.google.android.gms.ads.AdListener() {
                 @Override public void onAdLoaded() {
                     bannerLoading = false;
                     bannerLoaded = true;
+                    if (bannerParent != null) {
+                        bannerParent.setVisibility(
+                                android.view.View.VISIBLE);
+                    }
                 }
                 @Override public void onAdFailedToLoad(LoadAdError e) {
                     bannerLoading = false;
                     bannerLoaded = false;
+                    // Collapse slot: failed/slow banner must
+                    // never leave a blocking strip.
+                    if (bannerParent != null) {
+                        bannerParent.setVisibility(
+                                android.view.View.GONE);
+                    }
                 }
             });
         }
@@ -229,9 +239,12 @@ public final class AdsManager {
             ((ViewGroup) banner.getParent()).removeView(banner);
         }
         bannerParent = container;
+        // Fixed 50dp, clipped in slot: never expands over tiles.
+        float density = activity.getResources()
+                .getDisplayMetrics().density;
         container.addView(banner, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+                (int) (50 * density + 0.5f)));
         if (initialized && !bannerLoaded) loadBanner();
     }
 
