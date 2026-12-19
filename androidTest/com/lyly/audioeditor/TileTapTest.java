@@ -230,8 +230,13 @@ public class TileTapTest {
         UiObject2 done = device.wait(
                 Until.findObject(By.text("Saved")), 20000);
         assertNotNull("Saved panel did not show", done);
+        UiObject2 fileRow = device.findObject(
+                By.textContains(".txt"));
+        if (fileRow == null) {
+            fileRow = device.findObject(By.textContains(".TXT"));
+        }
         assertNotNull("Finished file not listed on saved panel",
-                device.findObject(By.textContains(".txt")));
+                fileRow);
         assertTrue("Save progress still showing after done",
                 device.findObject(By.desc("Save progress")) == null);
         UiObject2 exit = device.findObject(By.textContains("EXIT"));
