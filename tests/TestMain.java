@@ -631,6 +631,29 @@ public class TestMain {
                         "បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត") != null
                 && Strings.translationsOf(
                         "បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត").length == 8);
+        // v1.19 regression: work first, ad before save.
+        check("v119 entry opens immediately free no ad",
+                ProLogic.entryOpensImmediately(false, false)
+                && ProLogic.entryOpensImmediately(false, true)
+                && ProLogic.entryOpensImmediately(true, false));
+        check("v119 save free ad ready shows ad first",
+                ProLogic.saveAdDecision(false, true, true, false)
+                        == ProLogic.SAVE_AD_SHOW);
+        check("v119 save pro direct no ad",
+                ProLogic.saveAdDecision(true, true, true, false)
+                        == ProLogic.SAVE_AD_SKIP_PRO
+                && ProLogic.saveAdDecision(true, false, false, false)
+                        == ProLogic.SAVE_AD_SKIP_PRO);
+        check("v119 save ad fail-open not ready/no consent",
+                ProLogic.saveAdDecision(false, false, true, false)
+                        == ProLogic.SAVE_AD_SKIP_NOT_READY
+                && ProLogic.saveAdDecision(false, true, false, false)
+                        == ProLogic.SAVE_AD_SKIP_NOT_READY
+                && ProLogic.saveAdDecision(false, false, false, false)
+                        == ProLogic.SAVE_AD_SKIP_NOT_READY);
+        check("v119 save double tap behind ad dropped",
+                ProLogic.saveAdDecision(false, true, true, true)
+                        == ProLogic.SAVE_AD_DROP_DOUBLE_TAP);
         check("C50 throttle free failures", ProLogic.lockoutMs(ProLogic.FREE_FAILURES) == 0
                 && ProLogic.lockRemainingSec(ProLogic.FREE_FAILURES, nowC, nowC) == 0);
         check("C50 throttle lockout grows capped", ProLogic.lockoutMs(5) == 30000

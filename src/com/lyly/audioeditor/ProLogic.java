@@ -121,6 +121,38 @@ public final class ProLogic {
         return guardSet && pausedWhilePending;
     }
 
+    // ---- v1.19: work first, ad before save ----
+    // Lyly: open the work screen first; a small Save button;
+    // when finishing, watch the ad to the end, then save.
+    // Slow internet must never block work or saving.
+
+    /** Tile tap always opens the work screen immediately. */
+    public static boolean entryOpensImmediately(boolean pro,
+                                                boolean adReady) {
+        return true; // no interstitial before entry, ever
+    }
+
+    public static final int SAVE_AD_SHOW = 0;
+    public static final int SAVE_AD_SKIP_PRO = 1;
+    public static final int SAVE_AD_SKIP_NOT_READY = 2;
+    public static final int SAVE_AD_DROP_DOUBLE_TAP = 3;
+
+    /**
+     * Save tap decision. PRO saves directly (no ads only).
+     * Free + ad ready + consent allows: show ONE interstitial,
+     * save on close. Ad not ready / no internet / consent
+     * denied: fail-open, save anyway without waiting.
+     * A save already waiting behind an ad drops double taps.
+     */
+    public static int saveAdDecision(boolean pro, boolean adReady,
+                                     boolean canRequestAds,
+                                     boolean alreadyShowing) {
+        if (alreadyShowing) return SAVE_AD_DROP_DOUBLE_TAP;
+        if (pro) return SAVE_AD_SKIP_PRO;
+        if (!adReady || !canRequestAds) return SAVE_AD_SKIP_NOT_READY;
+        return SAVE_AD_SHOW;
+    }
+
     // ---- Login / recovery throttle ----
 
     /** Failures allowed before lockout starts. */

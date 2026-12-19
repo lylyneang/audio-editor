@@ -244,11 +244,11 @@ public class MainActivity extends Activity {
     private FrameLayout bannerContainer;
     private String proPrice; // formatted price from Play only
     private TextView proPriceView; // open PRO dialog price line
-    private String pendingOp; // feature waiting behind the Free-plan ad
+    private Runnable pendingSave; // save waiting behind the ad (v1.19)
     private boolean interstitialShowing; // double-tap race guard
-    // v1.18 fail-open gate: a lost ad callback must never latch
-    // the tiles. Generation makes late callbacks no-ops; the
-    // watchdog/resume recovery opens the pending tool anyway.
+    // v1.18 fail-open gate, v1.19 moved to Save: a lost ad
+    // callback must never latch saving. Generation makes late
+    // callbacks no-ops; watchdog/resume recovery saves anyway.
     private long interstitialSinceMs;
     private boolean interstitialShown;
     private boolean pausedWhileInterstitial;
@@ -961,10 +961,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        // v1.18: resumed while an interstitial was pending =>
-        // no fullscreen ad covers us any more. Give the dismiss
-        // callback a short grace, then open the pending tool
-        // anyway so a lost callback cannot latch the tiles.
+        // Resumed while a save ad was pending => no fullscreen
+        // ad covers us any more. Give the dismiss callback a
+        // short grace, then run the pending save anyway so a
+        // lost callback cannot latch saving.
         if (ProLogic.resumeRecoveryDue(interstitialShowing,
                 pausedWhileInterstitial)) {
             final int gen = interstitialGen;
@@ -974,7 +974,7 @@ public class MainActivity extends Activity {
                             && interstitialShowing
                             && !isFinishing() && !isDestroyed()) {
                         Log.d("AudioEditorAds",
-                                "resume recovery opens pending tool");
+                                "resume recovery runs pending save");
                         finishPendingInterstitial(gen, true);
                     }
                 }
@@ -1487,19 +1487,12 @@ public class MainActivity extends Activity {
                     @Override public void run() { v.setAlpha(1f); }
                 }, 350);
                 busy(T("បើកផ្ទាំង ") + opName(op));
-                try {
-                    if (isPro()) {
-                        openToolSafe(op, false);
-                    } else {
-                        // Free plan: ad first, then the work
-                        // screen; any ad failure opens it anyway.
-                        showInterstitialAd(op);
-                    }
-                } catch (Throwable t) {
-                    Log.d("AudioEditorAds", "tile tap failed: " + t);
-                    cancelPendingInterstitial();
-                    openToolSafe(op, false);
-                }
+                // v1.19 (Lyly): work screen first, immediately.
+                // No ad before entry; slow internet never
+                // blocks work. The interstitial preloads in
+                // the background while working, for Save.
+                openToolSafe(op, false);
+                preloadSaveAd();
             }
         });
         return frame;
@@ -1569,6 +1562,26 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    /** Small compact Save button (v1.19, Lyly: small button). */
+    private Button smallSaveButton(String text,
+                                   View.OnClickListener action) {
+        controlCount++;
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(14);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(0xFF06222E);
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xFF35C4FF, 0xFF2EE6A8});
+        bg.setCornerRadius(dp(12));
+        b.setBackground(bg);
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        b.setMinimumHeight(dp(40));
+        b.setOnClickListener(action);
+        return b;
+    }
+
     private Button saveButton(String text, View.OnClickListener action) {
         controlCount++;
         Button b = new Button(this);
@@ -1612,9 +1625,10 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Two big save buttons BELOW the tool controls (Lyly's order):
-     * save as MP3 / save as WAV. Both actually work; MP3 uses the
-     * bundled LAME encoder.
+     * Two small save buttons below the tool controls (v1.19):
+     * MP3 / WAV. Tapping one finishes the work: Free users
+     * watch one interstitial first (fail-open), then saving
+     * proceeds automatically via runJob's save gate.
      */
     private View saveFormatButtons(final FormatAction action) {
         LinearLayout wrap = new LinearLayout(this);
@@ -1624,13 +1638,13 @@ public class MainActivity extends Activity {
         wrap.addView(lab);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        Button mp3 = registerBusyView(saveButton(T("រក្សាទុកជា MP3"), new View.OnClickListener() {
+        Button mp3 = registerBusyView(smallSaveButton("MP3", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(T("រក្សាទុកជា MP3"));
                 action.start("mp3");
             }
         }));
-        Button wav = registerBusyView(saveButton(T("រក្សាទុកជា WAV"), new View.OnClickListener() {
+        Button wav = registerBusyView(smallSaveButton("WAV", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(T("រក្សាទុកជា WAV"));
                 action.start("wav");
@@ -1656,7 +1670,7 @@ public class MainActivity extends Activity {
         TextView lab = label(T("រក្សាទុកជា៖"));
         lab.setPadding(0, dp(12), 0, dp(6));
         wrap.addView(lab);
-        wrap.addView(registerBusyView(saveButton(T("រក្សាទុកជា WAV"),
+        wrap.addView(registerBusyView(smallSaveButton("WAV",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 busy(T("រក្សាទុកជា WAV"));
@@ -4150,10 +4164,10 @@ public class MainActivity extends Activity {
         restoreToolState("settings");
     }
 
-    /** Clear the interstitial guard without opening a tool. */
+    /** Clear the save-ad guard without saving. */
     private void cancelPendingInterstitial() {
         interstitialGen++;
-        pendingOp = null;
+        pendingSave = null;
         interstitialShowing = false;
         interstitialShown = false;
         interstitialSinceMs = 0;
@@ -4166,16 +4180,28 @@ public class MainActivity extends Activity {
 
     /**
      * Idempotent finisher: clears the guard and (optionally)
-     * opens the pending tool exactly once. Late/duplicate ad
+     * runs the pending save exactly once. Late/duplicate ad
      * callbacks carry an old generation and become no-ops.
      */
-    private void finishPendingInterstitial(int gen, boolean open) {
+    private void finishPendingInterstitial(int gen, boolean save) {
         if (gen != interstitialGen) return;
-        String op = pendingOp;
+        Runnable pending = pendingSave;
         cancelPendingInterstitial();
-        if (open && op != null
+        if (save && pending != null
                 && !isFinishing() && !isDestroyed()) {
-            openToolSafe(op, false);
+            pending.run();
+        }
+        preloadSaveAd(); // ready for the next save
+    }
+
+    /** Preload the save interstitial while the user works. */
+    private void preloadSaveAd() {
+        try {
+            if (isPro()) return;
+            ensureAdsAndBilling();
+            if (ads != null) ads.loadInterstitial();
+        } catch (Throwable t) {
+            Log.d("AudioEditorAds", "preload failed: " + t);
         }
     }
 
@@ -4194,45 +4220,44 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Free-plan interstitial, frequency capped: at most one
-     * per ProLogic.INTERSTITIAL_MIN_GAP_MS, never on every
-     * tile tap, and a double tap cannot queue a second ad.
-     * Within the cap (or no ad ready, or consent denied) the
-     * tool opens directly. PRO skips ads.
-     *
-     * v1.18 fail-open (v1.17 bug: work screens would not
-     * open): if show() neither presents the ad nor fires a
-     * terminal callback, the watchdog / resume recovery /
-     * next-tap stale-guard recovery opens the tool anyway.
-     * The ad can never latch the tiles.
+     * v1.19 save gate (Lyly): work first, small Save button;
+     * when finishing, Free users watch ONE interstitial to
+     * the end/close first, then saving proceeds automatically.
+     * PRO saves immediately (PRO = no ads only). Fail-open:
+     * ad not loaded / no internet / consent denied / show
+     * fails or never presents (watchdog) => save anyway
+     * without waiting. Slow internet never blocks saving.
+     * Validation already happened before runJob/TTS start,
+     * so nobody watches an ad only to hit a "pick a file"
+     * error.
      */
-    private void showInterstitialAd(final String op) {
-        long now = System.currentTimeMillis();
-        int gate = ProLogic.tileGateDecision(
-                interstitialShowing || pendingOp != null,
-                interstitialSinceMs, now);
-        if (gate == ProLogic.GATE_DROP_DOUBLE_TAP) return;
-        if (gate == ProLogic.GATE_RECOVER_STALE) {
-            Log.d("AudioEditorAds", "stale interstitial guard recovered");
+    private void saveWithAd(final Runnable save) {
+        // Stale-guard recovery first: an old pending save
+        // whose ad never presented must not latch this save.
+        if (ProLogic.tileGateDecision(
+                interstitialShowing || pendingSave != null,
+                interstitialSinceMs, System.currentTimeMillis())
+                == ProLogic.GATE_RECOVER_STALE) {
             cancelPendingInterstitial();
         }
         ensureAdsAndBilling();
-        long last = prefs().getLong("last_interstitial_ms", 0L);
-        boolean allowed = ProLogic.interstitialAllowed(isPro(), false,
-                last, System.currentTimeMillis());
-        if (!allowed || ads == null || !ads.canRequestAds()
-                || !ads.interstitialReady()) {
-            if (ads != null) ads.loadInterstitial();
-            openToolSafe(op, false);
+        boolean ready = ads != null && ads.interstitialReady();
+        boolean can = ads != null && ads.canRequestAds();
+        int decision = ProLogic.saveAdDecision(isPro(), ready, can,
+                interstitialShowing || pendingSave != null);
+        if (decision == ProLogic.SAVE_AD_DROP_DOUBLE_TAP) return;
+        if (decision != ProLogic.SAVE_AD_SHOW) {
+            preloadSaveAd();
+            save.run();
             return;
         }
-        pendingOp = op;
+        pendingSave = save;
         interstitialShowing = true;
         interstitialShown = false;
         interstitialSinceMs = System.currentTimeMillis();
         final int gen = ++interstitialGen;
         // Watchdog: no presentation within the window means
-        // show() was lost; open the tool anyway.
+        // show() was lost; save anyway.
         interstitialWatchdog = new Runnable() {
             @Override public void run() {
                 if (ProLogic.interstitialWatchdogDue(
@@ -4240,7 +4265,7 @@ public class MainActivity extends Activity {
                         interstitialSinceMs,
                         System.currentTimeMillis())) {
                     Log.d("AudioEditorAds",
-                            "interstitial watchdog opens tool");
+                            "interstitial watchdog runs save");
                     finishPendingInterstitial(gen, true);
                 }
             }
@@ -4249,12 +4274,8 @@ public class MainActivity extends Activity {
                 ProLogic.INTERSTITIAL_SHOW_WATCHDOG_MS + 250);
         ads.showInterstitial(new AdsManager.Done() {
             @Override public void run() {
-                // Actually presented: burn the frequency cap
-                // only now, and disarm the watchdog.
                 if (gen != interstitialGen) return;
                 interstitialShown = true;
-                prefs().edit().putLong("last_interstitial_ms",
-                        System.currentTimeMillis()).apply();
                 if (interstitialWatchdog != null) {
                     interstitialHandler
                             .removeCallbacks(interstitialWatchdog);
@@ -4263,6 +4284,8 @@ public class MainActivity extends Activity {
             }
         }, new AdsManager.Done() {
             @Override public void run() {
+                // Ad watched to the end / closed / failed:
+                // now save, automatically.
                 finishPendingInterstitial(gen, true);
             }
         });
@@ -4695,6 +4718,14 @@ public class MainActivity extends Activity {
      * ignored while a job runs (buttons grey out; no panel/toast).
      */
     private void runJob(final String actionName, final Job job) {
+        // v1.19: every export/save job passes the save gate
+        // (ad first for Free, fail-open, PRO direct).
+        saveWithAd(new Runnable() {
+            @Override public void run() { runJobNow(actionName, job); }
+        });
+    }
+
+    private void runJobNow(final String actionName, final Job job) {
         busy(actionName);
         if (!acquireJob()) return;
         final String opAtStart = currentOp;
@@ -5770,7 +5801,7 @@ public class MainActivity extends Activity {
         col.addView(c2);
 
         final EditText nameF = outputNameField(col, "video");
-        col.addView(registerBusyView(saveButton(T("បង្កើតវីដេអូ MP4"), new View.OnClickListener() {
+        col.addView(registerBusyView(smallSaveButton(T("បង្កើតវីដេអូ MP4"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (fileAt(0) == null) { toast(T("ជ្រើសសម្លេងសិន")); return; }
                 if (fileAt(1) == null) { toast(T("ជ្រើសរូបភាពសិន")); return; }
@@ -6324,6 +6355,18 @@ public class MainActivity extends Activity {
                 final String t = text.getText().toString().trim();
                 if (t.isEmpty()) { toast(T("សរសេរអត្ថបទសិន")); return; }
                 if (!applyTtsSettings(lang, pitch, speed)) return;
+                // v1.19 save gate, same as runJob exports.
+                saveWithAd(new Runnable() {
+                    @Override public void run() {
+                        startTtsSave(format, t, nameF);
+                    }
+                });
+            }
+        }));
+    }
+
+    private void startTtsSave(final String format, final String t,
+                              final EditText nameF) {
                 if (!acquireJob()) return;
                 busy(T("Text to Audio បង្កើតឯកសារសម្លេង"));
                 stopPlayer();
@@ -6350,8 +6393,6 @@ public class MainActivity extends Activity {
                         return;
                     }
                 }
-            }
-        }));
     }
 
     // ---- 13) Speech to Text screen ----
@@ -6427,7 +6468,7 @@ public class MainActivity extends Activity {
         col.addView(c3);
 
         final EditText nameF = outputNameField(col, "speech-text");
-        col.addView(saveButton(T("រក្សាទុកជាឯកសារអត្ថបទ"), new View.OnClickListener() {
+        col.addView(registerBusyView(smallSaveButton(T("រក្សាទុកជាឯកសារអត្ថបទ"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 final String t = sttResult.getText().toString();
                 if (t.trim().isEmpty()) { toast(T("មិនទាន់មានអត្ថបទទេ")); return; }
@@ -6451,7 +6492,7 @@ public class MainActivity extends Activity {
                     }
                 });
             }
-        }));
+        })));
     }
 
     private void startRecognition(RadioGroup lang) {

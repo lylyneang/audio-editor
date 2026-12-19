@@ -29,8 +29,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Google AdMob ads: top banner, interstitial (frequency
- * capped by caller), rewarded for Watch Ads -> PRO 24h
+ * Google AdMob ads: top banner, interstitial before save
+ * (v1.19, fail-open), rewarded for Watch Ads -> PRO 24h
  * (PRO = no ads only; all features are free).
  *
  * UMP consent: requested first; ads load only when consent
@@ -278,6 +278,8 @@ public final class AdsManager {
                     @Override public void onAdLoaded(InterstitialAd ad) {
                         interstitialLoading = false;
                         interstitial = ad;
+                        interstitialLoadedMs =
+                                System.currentTimeMillis();
                     }
                     @Override public void onAdFailedToLoad(LoadAdError e) {
                         interstitialLoading = false;

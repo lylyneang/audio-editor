@@ -68,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp build/outputs/apk/release/*.apk AudioEditor-v1.18-code19-20261219.apk
-          cp build/outputs/bundle/release/*.aab AudioEditor-v1.18-code19-20261219.aab
-          ls -l AudioEditor-v1.18-code19-20261219.apk AudioEditor-v1.18-code19-20261219.aab
-          gh release create v1.18-code19 AudioEditor-v1.18-code19-20261219.apk AudioEditor-v1.18-code19-20261219.aab --title "Audio Editor v1.18 code19" --notes "TEST AdMob IDs. Fix: work screens always open (interstitial fail-open). PRO = no ads only." || gh release upload v1.18-code19 AudioEditor-v1.18-code19-20261219.apk AudioEditor-v1.18-code19-20261219.aab --clobber
+          cp build/outputs/apk/release/*.apk AudioEditor-v1.19-code20-20261219.apk
+          cp build/outputs/bundle/release/*.aab AudioEditor-v1.19-code20-20261219.aab
+          ls -l AudioEditor-v1.19-code20-20261219.apk AudioEditor-v1.19-code20-20261219.aab
+          gh release create v1.19-code20 AudioEditor-v1.19-code20-20261219.apk AudioEditor-v1.19-code20-20261219.aab --title "Audio Editor v1.19 code20" --notes "TEST AdMob IDs. Work screen opens first; small Save button; Free watches one interstitial before save (fail-open on slow internet); PRO saves directly, no ads only." || gh release upload v1.19-code20 AudioEditor-v1.19-code20-20261219.apk AudioEditor-v1.19-code20-20261219.aab --clobber
