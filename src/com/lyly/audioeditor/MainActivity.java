@@ -1365,7 +1365,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
         blp.setMargins(0, dp(2), 0, dp(6));
         bannerContainer.setLayoutParams(blp);
-        bannerContainer.setVisibility(isPro() ? View.GONE : View.VISIBLE);
+        bannerContainer.setVisibility(View.GONE); // collapsed until loaded; app never waits for banner
         return bannerContainer;
     }
 
