@@ -119,4 +119,80 @@ public class TileTapTest {
         assertTrue("File picker did not open from Merge", picker);
         device.pressBack();
     }
+
+    @Test
+    public void saveShowsProgressThenDoneAndBackWorks() {
+        // Seed PRO 24h (valid HMAC) so Save runs immediately
+        // with no ads, like a paid/PRO user.
+        Context ctx = ApplicationProvider.getApplicationContext();
+        long until = System.currentTimeMillis() + 24L * 3600 * 1000;
+        ctx.getSharedPreferences("audio_editor", Context.MODE_PRIVATE)
+                .edit()
+                .putLong("pro_until_ms", until)
+                .putString("pro_hmac",
+                        Security.proTag(until, "test@example.com"))
+                .commit();
+        UiObject2 tile = device.wait(
+                Until.findObject(By.desc("Speech to Text")), 20000);
+        assertNotNull("Speech to Text tile not found", tile);
+        for (int i = 0; i < 6; i++) {
+            android.graphics.Rect b = tile.getVisibleBounds();
+            if (b.top >= 0 && b.bottom <= device.getDisplayHeight()) break;
+            device.swipe(device.getDisplayWidth() / 2,
+                    device.getDisplayHeight() * 3 / 4,
+                    device.getDisplayWidth() / 2,
+                    device.getDisplayHeight() / 4, 20);
+            device.waitForIdle(1000);
+            tile = device.findObject(By.desc("Speech to Text"));
+            assertNotNull("STT tile lost while scrolling", tile);
+        }
+        tile.click();
+        UiObject2 field = device.wait(Until.findObject(
+                By.clazz("android.widget.EditText")), 10000);
+        assertNotNull("STT text field not found", field);
+        // Result field is the tall one; type into every empty
+        // field is wrong (name field), so pick by hint text.
+        UiObject2 result = device.findObject(
+                By.textContains("Text will appear"));
+        if (result == null) result = field;
+        result.click();
+        result.setText("hello save progress");
+        device.pressBack(); // close keyboard
+        UiObject2 save = null;
+        for (int i = 0; i < 6 && save == null; i++) {
+            save = device.findObject(By.textContains("SAVE AS TEXT"));
+            if (save == null) {
+                save = device.findObject(
+                        By.textContains("Save as text"));
+            }
+            if (save == null) {
+                device.swipe(device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() * 3 / 4,
+                        device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() / 4, 20);
+                device.waitForIdle(800);
+            }
+        }
+        assertNotNull("Save as text button not found", save);
+        save.click();
+        // Save progress dialog shows, then success replaces it.
+        UiObject2 done = device.wait(
+                Until.findObject(By.textContains("Success")), 20000);
+        if (done == null) {
+            done = device.findObject(By.textContains("Outputs"));
+        }
+        assertNotNull("Save did not finish (no success dialog)", done);
+        assertTrue("Save progress still showing after done",
+                device.findObject(By.desc("Save progress")) == null);
+        UiObject2 stay = device.findObject(By.textContains("STAY"));
+        if (stay == null) stay = device.findObject(
+                By.textContains("Stay"));
+        if (stay != null) stay.click();
+        device.waitForIdle(1000);
+        // Leaving works again after saving finished.
+        device.pressBack();
+        boolean home = device.wait(
+                Until.findObject(By.desc("Trim")), 10000) != null;
+        assertTrue("Back to home blocked after save finished", home);
+    }
 }

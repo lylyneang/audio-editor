@@ -38,6 +38,7 @@ public final class Strings {
   }
  }
  static {
+  M.put("កំពុងរក្សាទុក", new String[]{"Saving","Menyimpan","正在保存","Đang lưu","กำลังบันทึก","저장 중","保存中","Enregistrement"});
   M.put("ត្រូវការ Internet", new String[]{"Internet required","Perlu internet","需要网络","Cần internet","ต้องใช้อินเทอร์เน็ต","인터넷이 필요합니다","インターネットが必要です","Internet requis"});
   M.put("កែសម្លេងចុងក្រោយ", new String[]{"Final sound polish","Polesan suara akhir","最终音质处理","Chỉnh âm cuối","ปรับเสียงสุดท้าย","최종 사운드 다듬기","最終サウンド仕上げ","Finition sonore"});
   M.put("ស្រាល", new String[]{"Light","Ringan","轻","Nhẹ","เบา","약하게","弱","Léger"});

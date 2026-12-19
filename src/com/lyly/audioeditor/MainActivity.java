@@ -189,6 +189,17 @@ public class MainActivity extends Activity {
     private final ExecutorService heavy =
             Executors.newSingleThreadExecutor();
     private final AtomicBoolean jobRunning = new AtomicBoolean(false);
+    // v1.22 (Lyly): after the save ads finish, saving keeps
+    // showing progress until done; only then can the user
+    // leave. This overrides the v1.16 no-working-panel rule
+    // ONLY for save progress (short label + real percent).
+    private volatile boolean saveInProgress;
+    private AlertDialog saveProgressDialog;
+    private ProgressBar saveProgressBar;
+    private TextView saveProgressText;
+    private volatile int saveProgressShown =
+            FileLogic.SAVE_PROGRESS_INDETERMINATE;
+    private volatile long saveProgressLastUiMs;
     private final List<View> busyViews = new ArrayList<View>();
     // Live preview load generation: stale decodes never start
     // playing after the user leaves the screen or taps again.
@@ -654,7 +665,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.21");
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.22");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -813,6 +824,7 @@ public class MainActivity extends Activity {
     }
 
     private void showLanguageScreen() {
+        if (blockIfSaving()) return;
         // Remember where to return after a language change so
         // watch-ads progress / settings / tool state survive.
         if (!"language".equals(currentOp)) {
@@ -887,6 +899,7 @@ public class MainActivity extends Activity {
     }
 
     private void goHome() {
+        if (blockIfSaving()) return;
         leaveMicTools(null);
         cancelPendingInterstitial();
         setShellVisible(true);
@@ -905,6 +918,7 @@ public class MainActivity extends Activity {
     }
 
     private void showOutputs() {
+        if (blockIfSaving()) return;
         leaveMicTools(null);
         cancelPendingInterstitial();
         setShellVisible(true);
@@ -924,6 +938,8 @@ public class MainActivity extends Activity {
     public void onBackPressed() { handleBack(); }
 
     private void handleBack() {
+        // Saving not finished: stay until it is done (v1.22).
+        if (blockIfSaving()) return;
         if ("auth_create".equals(currentOp) || "auth_login".equals(currentOp)) {
             super.onBackPressed(); // cannot enter app without account
         } else if ("language".equals(currentOp) && langFromAuth
@@ -1641,6 +1657,133 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** True (with a short toast) while a save is running:
+     *  back/exit/tile navigation waits until saving ends. */
+    private boolean blockIfSaving() {
+        if (!FileLogic.saveBlocksNavigation(saveInProgress)) {
+            return false;
+        }
+        toast(T("កំពុងរក្សាទុក"));
+        return true;
+    }
+
+    /** Start the save progress dialog (UI thread). Shown
+     *  continuously, not cancelable, until endSaveProgress. */
+    private void beginSaveProgress() {
+        saveInProgress = true;
+        saveProgressShown = FileLogic.SAVE_PROGRESS_INDETERMINATE;
+        saveProgressLastUiMs = 0;
+        if (isFinishing() || isDestroyed()) return;
+        try {
+            if (saveProgressDialog != null
+                    && saveProgressDialog.isShowing()) {
+                updateSaveProgressUi();
+                return;
+            }
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(20), dp(8), dp(20), dp(16));
+            saveProgressText = new TextView(this);
+            saveProgressText.setText(T("កំពុងរក្សាទុក"));
+            saveProgressText.setTextSize(16);
+            saveProgressText.setGravity(Gravity.CENTER);
+            box.addView(saveProgressText);
+            saveProgressBar = new ProgressBar(this, null,
+                    android.R.attr.progressBarStyleHorizontal);
+            saveProgressBar.setMax(100);
+            saveProgressBar.setIndeterminate(true);
+            saveProgressBar.setContentDescription("Save progress");
+            LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, dp(12), 0, 0);
+            box.addView(saveProgressBar, lp);
+            saveProgressDialog = new AlertDialog.Builder(this)
+                    .setTitle(T("កំពុងរក្សាទុក"))
+                    .setView(box)
+                    .setCancelable(false)
+                    .create();
+            saveProgressDialog.setCanceledOnTouchOutside(false);
+            saveProgressDialog.show();
+        } catch (Throwable t) {
+            // Dialog failure must not lose the save itself;
+            // navigation stays blocked by saveInProgress.
+            Log.d("AudioEditorSave", "progress dialog: " + t);
+        }
+    }
+
+    /** Real percent update from any thread (monotonic). */
+    private void updateSaveProgressPercent(int pct) {
+        int next = FileLogic.saveProgressMonotonic(
+                saveProgressShown, pct);
+        if (next == saveProgressShown) return;
+        saveProgressShown = next;
+        long now = System.currentTimeMillis();
+        if (now - saveProgressLastUiMs < 100) {
+            // Still refresh shortly after, so the last percent
+            // of a burst is never lost from the screen.
+            interstitialHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    updateSaveProgressUi();
+                }
+            }, 120);
+            return;
+        }
+        saveProgressLastUiMs = now;
+        runOnUiThread(new Runnable() {
+            @Override public void run() { updateSaveProgressUi(); }
+        });
+    }
+
+    /** Phase progress: done/total mapped to [startPct,endPct]. */
+    private void updateSaveProgressPhase(int startPct, int endPct,
+                                         long done, long total) {
+        updateSaveProgressPercent(FileLogic.savePhasePercent(
+                startPct, endPct, done, total));
+    }
+
+    private AudioEngine.ProgressListener saveProgressListener(
+            final int startPct, final int endPct) {
+        return new AudioEngine.ProgressListener() {
+            @Override public void onProgress(long done, long total) {
+                updateSaveProgressPhase(startPct, endPct, done, total);
+            }
+        };
+    }
+
+    private void updateSaveProgressUi() {
+        if (saveProgressBar == null || saveProgressText == null) {
+            return;
+        }
+        int pct = saveProgressShown;
+        if (pct < 0) {
+            saveProgressBar.setIndeterminate(true);
+            saveProgressText.setText(T("កំពុងរក្សាទុក"));
+        } else {
+            saveProgressBar.setIndeterminate(false);
+            saveProgressBar.setProgress(pct);
+            saveProgressText.setText(T("កំពុងរក្សាទុក")
+                    + "  " + pct + "%");
+        }
+    }
+
+    /** Save finished or failed: unblock leaving, hide dialog. */
+    private void endSaveProgress() {
+        saveInProgress = false;
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (saveProgressDialog != null) {
+                    try { saveProgressDialog.dismiss(); }
+                    catch (Exception ignored) { }
+                    saveProgressDialog = null;
+                }
+                saveProgressBar = null;
+                saveProgressText = null;
+            }
+        });
+    }
+
     private void toast(String msg) {
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
     }
@@ -1730,8 +1873,14 @@ public class MainActivity extends Activity {
                              final String format) throws Exception {
         return OutputNames.writeUnique(f, new OutputNames.Writer() {
             @Override public void write(File temp) throws Exception {
-                if ("mp3".equals(format)) Mp3Encoder.encode(pcm, temp);
-                else AudioEngine.writeWav(pcm, temp);
+                if ("mp3".equals(format)) {
+                    // Native LAME is one call: no honest percent,
+                    // the bar stays indeterminate until done.
+                    Mp3Encoder.encode(pcm, temp);
+                } else {
+                    AudioEngine.writeWav(pcm, temp,
+                            saveProgressListener(5, 90));
+                }
             }
         });
     }
@@ -3827,6 +3976,7 @@ public class MainActivity extends Activity {
     }
 
     private void showSettingsScreen() {
+        if (blockIfSaving()) return;
         currentOp = "settings";
         LinearLayout col = screenShell(T("ការកំណត់"));
         final SharedPreferences pf = prefs();
@@ -4745,6 +4895,7 @@ public class MainActivity extends Activity {
     // PRO = no ads only; price from Play only; short terms.
     // ------------------------------------------------------------------
     private void showProScreen() {
+        if (blockIfSaving()) return;
         ensureAdsAndBilling();
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -4863,6 +5014,7 @@ public class MainActivity extends Activity {
     }
 
     private void openTool(String op, boolean keepFiles) {
+        if (blockIfSaving()) return;
         // Preserve settings + preview position across rebuilds
         // (picker return, ad, navigation). The new screen's
         // liveRow adopts the preview if the files still match,
@@ -4980,6 +5132,9 @@ public class MainActivity extends Activity {
     private void runJobNow(final String actionName, final Job job) {
         busy(actionName);
         if (!acquireJob()) return;
+        // Ads already finished (save gate): show saving until
+        // done, block leaving meanwhile (v1.22).
+        beginSaveProgress();
         final String opAtStart = currentOp;
         final ProgressDialog pd = showProgress("");
         // Free preview PCM memory for the export decode; position
@@ -4998,8 +5153,18 @@ public class MainActivity extends Activity {
                     // Every output also goes to public
                     // Music/Movies/Download AudioEditor so
                     // other apps can use it (Lyly v1.19).
-                    if (made != null) for (File f : made) {
-                        if (!copyToMediaStore(f)) copyFailed = true;
+                    if (made != null) {
+                        int idx = 0;
+                        for (File f : made) {
+                            updateSaveProgressPhase(90, 99,
+                                    idx, made.size());
+                            if (!copyToMediaStore(f)) {
+                                copyFailed = true;
+                            }
+                            idx++;
+                            updateSaveProgressPhase(90, 99,
+                                    idx, made.size());
+                        }
                     }
                 } catch (Throwable t) {
                     err = t.getMessage();
@@ -5012,6 +5177,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         dismissProgress(pd);
+                        endSaveProgress();
                         releaseJob();
                         // Result is already saved + copied and
                         // listed in Outputs, whatever screen the
@@ -6097,7 +6263,8 @@ public class MainActivity extends Activity {
                                 outputsDir());
                         try {
                             VideoMaker.makeMp4(MainActivity.this, audio,
-                                    image, temp, wh[0], wh[1]);
+                                    image, temp, wh[0], wh[1],
+                                    saveProgressListener(5, 90));
                             return one(OutputNames.moveUnique(temp,
                                     new File(outputsDir(), out)));
                         } catch (Throwable t) {
@@ -6390,6 +6557,8 @@ public class MainActivity extends Activity {
                     return;
                 }
                 save.done++;
+                updateSaveProgressPhase(5, 85,
+                        save.done, save.expected);
                 armTtsTimeout(save);
                 if (save.done >= save.expected) {
                     convertTtsSave(save);
@@ -6455,6 +6624,7 @@ public class MainActivity extends Activity {
                             finishTtsSave(save, e2);
                             return;
                         }
+                        endSaveProgress();
                         save.finished = true;
                         ttsSave = null;
                         ttsSaving = false;
@@ -6504,6 +6674,7 @@ public class MainActivity extends Activity {
         if (ttsSave == save) ttsSave = null;
         ttsSaving = false;
         if (ttsTimeout != null) ttsHandler.removeCallbacks(ttsTimeout);
+        endSaveProgress();
         releaseJob();
         if (!isFinishing() && !isDestroyed()) toast(error);
     }
@@ -6651,6 +6822,7 @@ public class MainActivity extends Activity {
     private void startTtsSave(final String format, final String t,
                               final EditText nameF) {
                 if (!acquireJob()) return;
+                beginSaveProgress();
                 busy(T("Text to Audio បង្កើតឯកសារសម្លេង"));
                 stopPlayer();
                 List<String> chunks = FileLogic.chunkText(
@@ -7713,6 +7885,10 @@ public class MainActivity extends Activity {
                 while ((n = in.read(buf)) > 0) {
                     os.write(buf, 0, n);
                     written += n;
+                    if (saveInProgress) {
+                        updateSaveProgressPhase(90, 99,
+                                written, f.length());
+                    }
                 }
                 os.flush();
                 if (written != f.length()) {

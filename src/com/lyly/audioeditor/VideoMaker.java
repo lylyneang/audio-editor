@@ -77,6 +77,16 @@ public class VideoMaker {
     public static void makeMp4(Context ctx, Uri audioUri, Uri imageUri, File out,
                                int targetWidth, int targetHeight)
             throws Exception {
+        makeMp4(ctx, audioUri, imageUri, out, targetWidth,
+                targetHeight, null);
+    }
+
+    /** As above, reporting real encode progress (audio frames
+     *  fed to the encoder of total frames) for the save bar. */
+    public static void makeMp4(Context ctx, Uri audioUri, Uri imageUri, File out,
+                               int targetWidth, int targetHeight,
+                               AudioEngine.ProgressListener progress)
+            throws Exception {
         if (ctx == null || audioUri == null) {
             throw new Exception(Strings.t("មិនបានជ្រើសឯកសារសម្លេងទេ។"));
         }
@@ -231,6 +241,10 @@ public class VideoMaker {
                     }
                 }
 
+                if (progress != null) {
+                    progress.onProgress(audioFeeder.framesFed,
+                            audioFeeder.totalFrames);
+                }
                 if (progressed) {
                     lastProgress = System.currentTimeMillis();
                 } else {

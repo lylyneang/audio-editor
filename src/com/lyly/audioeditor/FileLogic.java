@@ -237,6 +237,45 @@ public final class FileLogic {
                 || n.endsWith(".m4a");
     }
 
+    // ---- Save progress (v1.22, Lyly) ------------------------------
+    // Saving after the ads finish must keep showing progress
+    // until it is done; only then may the user leave. Percent is
+    // real (bytes/frames/chunks written), never invented: an
+    // unknown total is indeterminate (-1), and the shown percent
+    // never goes backwards and never claims 100 before the save
+    // (incl. the public copy) has actually finished.
+    public static final int SAVE_PROGRESS_INDETERMINATE = -1;
+
+    /** Real percent for done/total, 0..99; -1 if total unknown. */
+    public static int savePercent(long done, long total) {
+        if (total <= 0) return SAVE_PROGRESS_INDETERMINATE;
+        long d = done < 0 ? 0 : Math.min(done, total);
+        int pct = (int) (d * 100L / total);
+        return Math.min(pct, 99);
+    }
+
+    /** Percent inside a phase mapped to [startPct, endPct]. */
+    public static int savePhasePercent(int startPct, int endPct,
+                                       long done, long total) {
+        int inner = savePercent(done, total);
+        if (inner < 0) return SAVE_PROGRESS_INDETERMINATE;
+        int start = Math.max(0, Math.min(99, startPct));
+        int end = Math.max(start, Math.min(99, endPct));
+        return Math.min(99, start + (end - start) * inner / 100);
+    }
+
+    /** Shown percent only moves forward; -1 keeps the old value. */
+    public static int saveProgressMonotonic(int shown, int next) {
+        if (next < 0) return shown;
+        int clamped = Math.max(0, Math.min(99, next));
+        return Math.max(shown, clamped);
+    }
+
+    /** Back / exit / tile navigation is blocked while saving. */
+    public static boolean saveBlocksNavigation(boolean saving) {
+        return saving;
+    }
+
     // ---- Job completion (59) --------------------------------------
     public static final int JOB_DIALOG = 0; // same screen: dialog+play
     public static final int JOB_TOAST = 1;  // navigated: short toast

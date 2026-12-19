@@ -1612,6 +1612,53 @@ public class TestMain {
             check("I10 unknown-cert string x10", ok);
         }
 
+        // v1.22 save progress: real percent, monotonic, blocks leaving
+        {
+            check("V122 save percent real",
+                    FileLogic.savePercent(0, 200) == 0
+                    && FileLogic.savePercent(50, 200) == 25
+                    && FileLogic.savePercent(200, 200) == 99
+                    && FileLogic.savePercent(999, 200) == 99
+                    && FileLogic.savePercent(5, 0) == -1
+                    && FileLogic.savePercent(-3, 200) == 0);
+            check("V122 save phase percent",
+                    FileLogic.savePhasePercent(5, 90, 0, 100) == 5
+                    && FileLogic.savePhasePercent(5, 90, 50, 100) == 47
+                    && FileLogic.savePhasePercent(90, 99, 100, 100) == 99
+                    && FileLogic.savePhasePercent(5, 90, 1, 0) == -1);
+            check("V122 save progress monotonic",
+                    FileLogic.saveProgressMonotonic(-1, 10) == 10
+                    && FileLogic.saveProgressMonotonic(40, 10) == 40
+                    && FileLogic.saveProgressMonotonic(40, -1) == 40
+                    && FileLogic.saveProgressMonotonic(40, 100) == 99);
+            check("V122 saving blocks navigation",
+                    FileLogic.saveBlocksNavigation(true)
+                    && !FileLogic.saveBlocksNavigation(false));
+            boolean ok = true;
+            for (int lang = 0; lang < 10; lang++) {
+                String v = Strings.tIn(lang, "កំពុងរក្សាទុក");
+                if (v == null || v.isEmpty()) ok = false;
+                if (lang != 0 && v.equals("កំពុងរក្សាទុក")) ok = false;
+            }
+            check("V122 saving string x10", ok);
+            // WAV write reports real progress ending at total.
+            final long[] last = {-1, -1};
+            final boolean[] mono = {true};
+            java.io.File tmpWav = java.io.File.createTempFile(
+                    "v122", ".wav");
+            AudioEngine.writeWav(tone(44100, 2, 1.0, 5000), tmpWav,
+                    new AudioEngine.ProgressListener() {
+                @Override public void onProgress(long done, long total) {
+                    if (done < last[0]) mono[0] = false;
+                    last[0] = done; last[1] = total;
+                }
+            });
+            check("V122 wav progress real + complete",
+                    mono[0] && last[0] == last[1] && last[1] > 0
+                    && tmpWav.length() > 44);
+            tmpWav.delete();
+        }
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

@@ -1,4 +1,4 @@
-// Audio Editor v1.21 — Gradle build (migrated from manual build.sh
+// Audio Editor v1.22 — Gradle build (migrated from manual build.sh
 // so AdMob / Play Billing / UMP SDKs can be dependencies).
 // Package com.lyly.audioeditor must never change.
 plugins {
@@ -13,8 +13,8 @@ android {
         applicationId 'com.lyly.audioeditor'
         minSdk 24
         targetSdk 36
-        versionCode 22
-        versionName '1.21'
+        versionCode 23
+        versionName '1.22'
         ndk { abiFilters 'arm64-v8a' }
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }

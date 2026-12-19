@@ -2347,8 +2347,18 @@ public class AudioEngine {
      *
      * @throws java.io.IOException if the file cannot be written.
      */
+    /** Real write/encode progress: done of total units. */
+    public interface ProgressListener {
+        void onProgress(long done, long total);
+    }
+
     public static void writeWav(Pcm pcm, java.io.File out)
             throws java.io.IOException {
+        writeWav(pcm, out, null);
+    }
+
+    public static void writeWav(Pcm pcm, java.io.File out,
+            ProgressListener progress) throws java.io.IOException {
         checkPcm(pcm);
         if (out == null) {
             throw new IllegalArgumentException(Strings.t("គ្មានឯកសារចេញទេ។"));
@@ -2378,6 +2388,9 @@ public class AudioEngine {
                 if (pos == chunk.length) {
                     stream.write(chunk);
                     pos = 0;
+                    if (progress != null) {
+                        progress.onProgress(i + 1L, samples);
+                    }
                 }
             }
             if (pos > 0) {
@@ -2387,6 +2400,9 @@ public class AudioEngine {
                 stream.write(0); // RIFF pad byte for odd data sizes
             }
             stream.flush();
+            if (progress != null) {
+                progress.onProgress(samples, samples);
+            }
             success = true;
         } catch (java.io.IOException e) {
             throw e;
