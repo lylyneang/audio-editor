@@ -256,6 +256,10 @@ public class MainActivity extends Activity {
     private final Handler interstitialHandler =
             new Handler(Looper.getMainLooper());
     private Runnable interstitialWatchdog;
+    private Button saveWaitButton; // small Save button tapped
+    private String saveWaitButtonText;
+    private Runnable saveAdPoll;
+    private long saveAdWaitSinceMs;
     private boolean shellVisible; // banner never over auth
     private String langReturnOp; // screen to return to after language
     private final Handler proHandler = new Handler(Looper.getMainLooper());
@@ -922,7 +926,7 @@ public class MainActivity extends Activity {
             if (watchAdsWatched > 0
                     && watchAdsWatched < WatchAds.REQUIRED) {
                 toast(String.format(Locale.US,
-                        T("មើលបាន %d/3 Ads — មិនទាន់បាន PRO ទេ ត្រូវមើលឱ្យចប់ ៣ ដង"),
+                        T("មើលបាន %d/5 Ads — មិនទាន់បាន PRO ទេ ត្រូវមើលឱ្យចប់ ៥ ដង"),
                         watchAdsWatched));
             }
             watchAdsWatched = 0;
@@ -965,8 +969,8 @@ public class MainActivity extends Activity {
         // ad covers us any more. Give the dismiss callback a
         // short grace, then run the pending save anyway so a
         // lost callback cannot latch saving.
-        if (ProLogic.resumeRecoveryDue(interstitialShowing,
-                pausedWhileInterstitial)) {
+        if (interstitialShown && ProLogic.resumeRecoveryDue(
+                interstitialShowing, pausedWhileInterstitial)) {
             final int gen = interstitialGen;
             interstitialHandler.postDelayed(new Runnable() {
                 @Override public void run() {
@@ -974,7 +978,7 @@ public class MainActivity extends Activity {
                             && interstitialShowing
                             && !isFinishing() && !isDestroyed()) {
                         Log.d("AudioEditorAds",
-                                "resume recovery runs pending save");
+                                "resume recovery: ad done, save");
                         finishPendingInterstitial(gen, true);
                     }
                 }
@@ -1578,7 +1582,13 @@ public class MainActivity extends Activity {
         b.setBackground(bg);
         b.setPadding(dp(10), dp(6), dp(10), dp(6));
         b.setMinimumHeight(dp(40));
-        b.setOnClickListener(action);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                saveWaitButton = (Button) v;
+                saveWaitButtonText = ((Button) v).getText().toString();
+                if (action != null) action.onClick(v);
+            }
+        });
         return b;
     }
 
@@ -1627,7 +1637,7 @@ public class MainActivity extends Activity {
     /**
      * Two small save buttons below the tool controls (v1.19):
      * MP3 / WAV. Tapping one finishes the work: Free users
-     * watch one interstitial first (fail-open), then saving
+     * watch one interstitial first (wait for ad), then saving
      * proceeds automatically via runJob's save gate.
      */
     private View saveFormatButtons(final FormatAction action) {
@@ -4012,7 +4022,7 @@ public class MainActivity extends Activity {
         adsTitle.setTextSize(18);
         adsTitle.setTypeface(Typeface.DEFAULT_BOLD);
         adsTitles.addView(adsTitle);
-        adsTitles.addView(mutedLabel(T("មើល Ads ៣ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
+        adsTitles.addView(mutedLabel(T("មើល Ads ៥ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
         adsHead.addView(adsTitles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         adsCard.addView(adsHead);
@@ -4072,7 +4082,7 @@ public class MainActivity extends Activity {
         } else {
             plan.addView(mutedLabel(T("មុខងារកែសម្លេងទាំងអស់ ប្រើបានឥតគិតថ្លៃ")));
             plan.addView(mutedLabel(T("• មាន Ads បង្ហាញក្នុងកម្មវិធី")));
-            plan.addView(mutedLabel("• " + T("មើល Ads ៣ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
+            plan.addView(mutedLabel("• " + T("មើល Ads ៥ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
         }
         col.addView(plan);
 
@@ -4168,6 +4178,12 @@ public class MainActivity extends Activity {
     private void cancelPendingInterstitial() {
         interstitialGen++;
         pendingSave = null;
+        saveAdWaitSinceMs = 0;
+        if (saveAdPoll != null) {
+            interstitialHandler.removeCallbacks(saveAdPoll);
+            saveAdPoll = null;
+        }
+        restoreSaveButton();
         interstitialShowing = false;
         interstitialShown = false;
         interstitialSinceMs = 0;
@@ -4192,6 +4208,33 @@ public class MainActivity extends Activity {
             pending.run();
         }
         preloadSaveAd(); // ready for the next save
+    }
+
+    /** Waiting state on the small Save button itself (no panel). */
+    private void setSaveButtonWaiting() {
+        if (saveWaitButton == null) return;
+        saveWaitButton.setText(T("កំពុងផ្ទុក Ads…"));
+        saveWaitButton.setEnabled(false);
+        saveWaitButton.setAlpha(0.6f);
+    }
+
+    private void restoreSaveButton() {
+        if (saveWaitButton == null) return;
+        if (saveWaitButtonText != null) {
+            saveWaitButton.setText(saveWaitButtonText);
+        }
+        saveWaitButton.setEnabled(!jobRunning.get());
+        saveWaitButton.setAlpha(jobRunning.get() ? 0.45f : 1f);
+        saveWaitButton = null;
+        saveWaitButtonText = null;
+    }
+
+    /** Ad never came: short error, tap Save again, no save. */
+    private void failPendingSave(int gen) {
+        if (gen != interstitialGen) return;
+        cancelPendingInterstitial();
+        toast(T("Ads មិនទាន់រួចទេ សូមរង់ចាំបន្តិច ហើយចុចម្តងទៀត"));
+        preloadSaveAd();
     }
 
     /** Preload the save interstitial while the user works. */
@@ -4223,10 +4266,13 @@ public class MainActivity extends Activity {
      * v1.19 save gate (Lyly): work first, small Save button;
      * when finishing, Free users watch ONE interstitial to
      * the end/close first, then saving proceeds automatically.
-     * PRO saves immediately (PRO = no ads only). Fail-open:
-     * ad not loaded / no internet / consent denied / show
-     * fails or never presents (watchdog) => save anyway
-     * without waiting. Slow internet never blocks saving.
+     * PRO saves immediately (PRO = no ads only). Lyly
+     * correction «រង់ចាំ ads សិន»: Free waits for the ad to
+     * load/show and finish before saving — no fail-open
+     * save on slow internet. Max wait SAVE_AD_MAX_WAIT_MS
+     * (30s) with «កំពុងផ្ទុក Ads…» on the small Save button
+     * itself (no working panel); then a short error and the
+     * user taps Save again. Free never saves without the ad.
      * Validation already happened before runJob/TTS start,
      * so nobody watches an ad only to hit a "pick a file"
      * error.
@@ -4246,18 +4292,62 @@ public class MainActivity extends Activity {
         int decision = ProLogic.saveAdDecision(isPro(), ready, can,
                 interstitialShowing || pendingSave != null);
         if (decision == ProLogic.SAVE_AD_DROP_DOUBLE_TAP) return;
-        if (decision != ProLogic.SAVE_AD_SHOW) {
-            preloadSaveAd();
+        if (decision == ProLogic.SAVE_AD_SKIP_PRO) {
             save.run();
             return;
         }
         pendingSave = save;
+        if (decision == ProLogic.SAVE_AD_WAIT_LOAD) {
+            waitForSaveAd();
+            return;
+        }
+        showSaveAd();
+    }
+
+    /** Wait (max 30s) for the interstitial to load, then show. */
+    private void waitForSaveAd() {
         interstitialShowing = true;
         interstitialShown = false;
         interstitialSinceMs = System.currentTimeMillis();
+        saveAdWaitSinceMs = interstitialSinceMs;
         final int gen = ++interstitialGen;
+        setSaveButtonWaiting();
+        preloadSaveAd();
+        saveAdPoll = new Runnable() {
+            @Override public void run() {
+                if (gen != interstitialGen || pendingSave == null) return;
+                if (isPro()) { // became PRO while waiting
+                    finishPendingInterstitial(gen, true);
+                    return;
+                }
+                ensureAdsAndBilling();
+                if (ads != null && ads.canRequestAds()
+                        && ads.interstitialReady()) {
+                    saveAdPoll = null;
+                    showSaveAd(gen);
+                    return;
+                }
+                if (ProLogic.saveAdWaitExpired(saveAdWaitSinceMs,
+                        System.currentTimeMillis())) {
+                    failPendingSave(gen);
+                    return;
+                }
+                if (ads != null) ads.loadInterstitial();
+                interstitialHandler.postDelayed(this, 700);
+            }
+        };
+        interstitialHandler.postDelayed(saveAdPoll, 700);
+    }
+
+    private void showSaveAd() { showSaveAd(++interstitialGen); }
+
+    private void showSaveAd(final int gen) {
+        interstitialShowing = true;
+        interstitialShown = false;
+        interstitialSinceMs = System.currentTimeMillis();
+        setSaveButtonWaiting();
         // Watchdog: no presentation within the window means
-        // show() was lost; save anyway.
+        // show() was lost; error, tap Save again (no save).
         interstitialWatchdog = new Runnable() {
             @Override public void run() {
                 if (ProLogic.interstitialWatchdogDue(
@@ -4265,8 +4355,8 @@ public class MainActivity extends Activity {
                         interstitialSinceMs,
                         System.currentTimeMillis())) {
                     Log.d("AudioEditorAds",
-                            "interstitial watchdog runs save");
-                    finishPendingInterstitial(gen, true);
+                            "interstitial watchdog: no save");
+                    failPendingSave(gen);
                 }
             }
         };
@@ -4284,17 +4374,21 @@ public class MainActivity extends Activity {
             }
         }, new AdsManager.Done() {
             @Override public void run() {
-                // Ad watched to the end / closed / failed:
-                // now save, automatically.
-                finishPendingInterstitial(gen, true);
+                // Ad watched to the end and closed: now save,
+                // automatically. Failed to show: no save.
+                if (interstitialShown) {
+                    finishPendingInterstitial(gen, true);
+                } else {
+                    failPendingSave(gen);
+                }
             }
         });
     }
 
     /**
-     * Watch Ads for PRO (no ads only): 3 rewarded ads; an ad
-     * counts only on the earned-reward callback. PRO 24h only
-     * after the 3rd. Progress survives a language change
+     * Watch Ads for PRO (no ads only): 5 rewarded ads (v1.19,
+     * Lyly raised 3 -> 5); an ad counts only on the
+     * earned-reward callback. PRO 24h only after the 5th. Progress survives a language change
      * (restore=true); quitting resets it. Not-loaded and
      * consent-denied states are explained truthfully, with a
      * privacy-options entry when consent blocks ads.
@@ -4318,9 +4412,9 @@ public class MainActivity extends Activity {
                 });
         LinearLayout adCard = card(null);
         adCard.addView(mutedLabel(
-                T("មើល Ads ៣ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
+                T("មើល Ads ៥ ដង បាន PRO គ្មាន Ads ២៤ ម៉ោង")));
         final TextView progressText = label(String.format(Locale.US,
-                T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"),
+                T("Ads ទី %d/5 — មើលឱ្យចប់ ៥ ដង ទទួលបាន PRO ២៤ ម៉ោង"),
                 WatchAds.currentAd(watchAdsWatched)));
         progressText.setTextSize(17);
         progressText.setTypeface(Typeface.DEFAULT_BOLD);
@@ -4344,7 +4438,7 @@ public class MainActivity extends Activity {
         privacyBtn.setVisibility(View.GONE);
         adCard.addView(privacyBtn);
         final Button quitBtn = actionButton(
-                String.format(Locale.US, T("បោះបង់ (មើលបាន %d/3)"),
+                String.format(Locale.US, T("បោះបង់ (មើលបាន %d/5)"),
                         watchAdsWatched),
                 T("បោះបង់ Ads"), new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -4352,7 +4446,7 @@ public class MainActivity extends Activity {
                 if (watchAdsWatched > 0
                         && watchAdsWatched < WatchAds.REQUIRED) {
                     toast(String.format(Locale.US,
-                            T("មើលបាន %d/3 Ads — មិនទាន់បាន PRO ទេ ត្រូវមើលឱ្យចប់ ៣ ដង"),
+                            T("មើលបាន %d/5 Ads — មិនទាន់បាន PRO ទេ ត្រូវមើលឱ្យចប់ ៥ ដង"),
                             watchAdsWatched));
                 }
                 watchAdsWatched = 0;
@@ -4463,7 +4557,7 @@ public class MainActivity extends Activity {
                 bar.setProgress(watchAdsWatched);
                 if (!WatchAds.isComplete(watchAdsWatched)) {
                     progressText.setText(String.format(Locale.US,
-                            T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"),
+                            T("Ads ទី %d/5 — មើលឱ្យចប់ ៥ ដង ទទួលបាន PRO ២៤ ម៉ោង"),
                             WatchAds.currentAd(watchAdsWatched)));
                     statusText.setText(String.format(Locale.US,
                             T("មើល Ads ទី %d ចប់ហើយ — នៅ %d ទៀត"),
@@ -4473,7 +4567,7 @@ public class MainActivity extends Activity {
                             T("មើល Ads ទី %d"),
                             WatchAds.currentAd(watchAdsWatched)));
                     quitBtn.setText(String.format(Locale.US,
-                            T("បោះបង់ (មើលបាន %d/3)"), watchAdsWatched));
+                            T("បោះបង់ (មើលបាន %d/5)"), watchAdsWatched));
                     return;
                 }
                 grantPro24h();
@@ -4481,7 +4575,7 @@ public class MainActivity extends Activity {
                 prefs().edit().remove("watch_progress_tmp").apply();
                 bar.setProgress(WatchAds.REQUIRED);
                 progressText.setText(String.format(Locale.US,
-                        T("Ads ទី %d/3 — មើលឱ្យចប់ ៣ ដង ទទួលបាន PRO ២៤ ម៉ោង"), 3));
+                        T("Ads ទី %d/5 — មើលឱ្យចប់ ៥ ដង ទទួលបាន PRO ២៤ ម៉ោង"), WatchAds.REQUIRED));
                 statusText.setText(T("អរគុណ! PRO គ្មាន Ads ២៤ ម៉ោងហើយ"));
                 toast(T("អរគុណ! PRO គ្មាន Ads ២៤ ម៉ោងហើយ"));
                 watchBtn.setEnabled(false);
@@ -4719,7 +4813,7 @@ public class MainActivity extends Activity {
      */
     private void runJob(final String actionName, final Job job) {
         // v1.19: every export/save job passes the save gate
-        // (ad first for Free, fail-open, PRO direct).
+        // (wait ad first for Free, PRO direct).
         saveWithAd(new Runnable() {
             @Override public void run() { runJobNow(actionName, job); }
         });

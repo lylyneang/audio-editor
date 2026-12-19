@@ -3,12 +3,12 @@ package com.lyly.audioeditor;
 /**
  * Watch Ads for PRO logic (Lyly v1.11: "កន្លែងមើល watch ads
  * ទទួលបាន Pro plane ត្រូវដាក់ ៣ ads" — where watching ads gets
- * the PRO plan, must put 3 ads). Pure logic, JVM-testable.
- * The user must watch 3 ads in a row; PRO 24h is granted only
- * after the 3rd ad completes. Quitting mid-way: no reward.
+ * the PRO plan, must put 5 ads (v1.19: Lyly raised 3 -> 5)). Pure logic, JVM-testable.
+ * The user must watch 5 ads in a row; PRO 24h is granted only
+ * after the 5th ad completes. Quitting mid-way: no reward.
  */
 public final class WatchAds {
-    public static final int REQUIRED = 3;
+    public static final int REQUIRED = 5;
 
     private WatchAds() { }
 
@@ -23,7 +23,7 @@ public final class WatchAds {
         return clampWatched(clampWatched(watched) + 1);
     }
 
-    /** 1-based number of the ad now showing (1/3, 2/3, 3/3). */
+    /** 1-based number of the ad now showing (1/5 .. 5/5). */
     public static int currentAd(int watched) {
         return Math.min(clampWatched(watched) + 1, REQUIRED);
     }
@@ -33,7 +33,7 @@ public final class WatchAds {
         return REQUIRED - clampWatched(watched);
     }
 
-    /** Reward only when all 3 ads were watched. */
+    /** Reward only when all 5 ads were watched. */
     public static boolean isComplete(int watched) {
         return clampWatched(watched) >= REQUIRED;
     }

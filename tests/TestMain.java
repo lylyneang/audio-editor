@@ -545,13 +545,13 @@ public class TestMain {
         check("ai settings apply + ceiling", AudioEngine.peakDbfs(aiOut) <= aiQuiet.ceilingDb + 0.1
                 && AudioEngine.rmsDbfs(aiOut) > AudioEngine.rmsDbfs(quiet));
 
-        // v1.11 Watch Ads: 3 ads in a row -> PRO 24h
-        check("watchads required 3", WatchAds.REQUIRED == 3);
-        check("watchads progress 1/3 2/3 3/3", WatchAds.currentAd(0)==1 && WatchAds.currentAd(1)==2 && WatchAds.currentAd(2)==3 && WatchAds.currentAd(3)==3);
-        check("watchads afterAd counts", WatchAds.afterAd(0)==1 && WatchAds.afterAd(1)==2 && WatchAds.afterAd(2)==3 && WatchAds.afterAd(3)==3);
-        check("watchads remaining", WatchAds.remaining(0)==3 && WatchAds.remaining(1)==2 && WatchAds.remaining(2)==1 && WatchAds.remaining(3)==0);
-        check("watchads reward only at 3", !WatchAds.isComplete(0) && !WatchAds.isComplete(1) && !WatchAds.isComplete(2) && WatchAds.isComplete(3));
-        check("watchads clamp safe", WatchAds.clampWatched(-2)==0 && WatchAds.clampWatched(99)==3 && WatchAds.afterAd(-1)==1);
+        // v1.19 Watch Ads: 5 ads in a row -> PRO 24h (Lyly 3->5)
+        check("watchads required 5", WatchAds.REQUIRED == 5);
+        check("watchads progress 1/5..5/5", WatchAds.currentAd(0)==1 && WatchAds.currentAd(1)==2 && WatchAds.currentAd(2)==3 && WatchAds.currentAd(3)==4 && WatchAds.currentAd(4)==5 && WatchAds.currentAd(5)==5);
+        check("watchads afterAd counts", WatchAds.afterAd(0)==1 && WatchAds.afterAd(3)==4 && WatchAds.afterAd(4)==5 && WatchAds.afterAd(5)==5);
+        check("watchads remaining", WatchAds.remaining(0)==5 && WatchAds.remaining(4)==1 && WatchAds.remaining(5)==0);
+        check("watchads reward only at 5", !WatchAds.isComplete(0) && !WatchAds.isComplete(3) && !WatchAds.isComplete(4) && WatchAds.isComplete(5));
+        check("watchads clamp safe", WatchAds.clampWatched(-2)==0 && WatchAds.clampWatched(99)==5 && WatchAds.afterAd(-1)==1);
 
         // v1.11 hacker protection: HMAC tamper logic
         String ptag = Security.proTag(1893456000000L, "lyly@example.com");
@@ -644,13 +644,18 @@ public class TestMain {
                         == ProLogic.SAVE_AD_SKIP_PRO
                 && ProLogic.saveAdDecision(true, false, false, false)
                         == ProLogic.SAVE_AD_SKIP_PRO);
-        check("v119 save ad fail-open not ready/no consent",
+        check("v119 save waits for ad load slow internet",
                 ProLogic.saveAdDecision(false, false, true, false)
-                        == ProLogic.SAVE_AD_SKIP_NOT_READY
+                        == ProLogic.SAVE_AD_WAIT_LOAD
                 && ProLogic.saveAdDecision(false, true, false, false)
-                        == ProLogic.SAVE_AD_SKIP_NOT_READY
+                        == ProLogic.SAVE_AD_WAIT_LOAD
                 && ProLogic.saveAdDecision(false, false, false, false)
-                        == ProLogic.SAVE_AD_SKIP_NOT_READY);
+                        == ProLogic.SAVE_AD_WAIT_LOAD);
+        check("v119 save ad wait expires 30s no save",
+                !ProLogic.saveAdWaitExpired(nowC, nowC + 29999)
+                && ProLogic.saveAdWaitExpired(nowC,
+                        nowC + ProLogic.SAVE_AD_MAX_WAIT_MS)
+                && !ProLogic.saveAdWaitExpired(0, nowC + 999999));
         check("v119 save double tap behind ad dropped",
                 ProLogic.saveAdDecision(false, true, true, true)
                         == ProLogic.SAVE_AD_DROP_DOUBLE_TAP);

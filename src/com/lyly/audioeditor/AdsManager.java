@@ -30,7 +30,7 @@ import java.util.List;
 
 /**
  * Google AdMob ads: top banner, interstitial before save
- * (v1.19, fail-open), rewarded for Watch Ads -> PRO 24h
+ * (v1.19 before save), rewarded for Watch Ads -> PRO 24h
  * (PRO = no ads only; all features are free).
  *
  * UMP consent: requested first; ads load only when consent

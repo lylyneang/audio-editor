@@ -134,23 +134,35 @@ public final class ProLogic {
 
     public static final int SAVE_AD_SHOW = 0;
     public static final int SAVE_AD_SKIP_PRO = 1;
-    public static final int SAVE_AD_SKIP_NOT_READY = 2;
+    public static final int SAVE_AD_WAIT_LOAD = 2;
     public static final int SAVE_AD_DROP_DOUBLE_TAP = 3;
 
     /**
      * Save tap decision. PRO saves directly (no ads only).
      * Free + ad ready + consent allows: show ONE interstitial,
-     * save on close. Ad not ready / no internet / consent
-     * denied: fail-open, save anyway without waiting.
-     * A save already waiting behind an ad drops double taps.
+     * save on close. Ad not ready yet (slow internet): WAIT
+     * for it to load (Lyly: «រង់ចាំ ads សិន»), up to
+     * SAVE_AD_MAX_WAIT_MS, then error and tap Save again —
+     * Free never saves without the ad. A save already
+     * waiting behind an ad drops double taps.
      */
     public static int saveAdDecision(boolean pro, boolean adReady,
                                      boolean canRequestAds,
                                      boolean alreadyShowing) {
         if (alreadyShowing) return SAVE_AD_DROP_DOUBLE_TAP;
         if (pro) return SAVE_AD_SKIP_PRO;
-        if (!adReady || !canRequestAds) return SAVE_AD_SKIP_NOT_READY;
+        if (!adReady || !canRequestAds) return SAVE_AD_WAIT_LOAD;
         return SAVE_AD_SHOW;
+    }
+
+    /** Max time a Save tap waits for the ad to load. */
+    public static final long SAVE_AD_MAX_WAIT_MS = 30000L;
+
+    /** Waiting for the save ad has timed out (no save). */
+    public static boolean saveAdWaitExpired(long waitSinceMs,
+                                            long nowMs) {
+        return waitSinceMs > 0
+                && nowMs - waitSinceMs >= SAVE_AD_MAX_WAIT_MS;
     }
 
     // ---- Login / recovery throttle ----
