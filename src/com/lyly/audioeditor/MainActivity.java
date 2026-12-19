@@ -546,8 +546,137 @@ public class MainActivity extends Activity {
     }
 
     private boolean isLoggedIn() {
-        return prefs().getBoolean("acct_logged_in", false)
-                && prefs().getString("acct_email", "").length() > 0;
+        if (prefs().getBoolean("acct_logged_in", false)
+                && prefs().getString("acct_email", "").length() > 0) {
+            return true;
+        }
+        // Offline cached server login keeps the app usable.
+        return prefs().getBoolean("server_logged_in", false)
+                && prefs().getString("server_email", "").length() > 0;
+    }
+
+    /** Firebase caches the user on-device: adopt it at start
+     *  so login survives offline and on a fresh install. */
+    private void adoptCachedServerUser() {
+        String em = ServerAuth.currentEmail();
+        if (em.isEmpty()) return;
+        SharedPreferences pf = prefs();
+        SharedPreferences.Editor ed = pf.edit()
+                .putString("server_email", em)
+                .putString("server_linked", em)
+                .putBoolean("server_logged_in", true);
+        if (pf.getString("acct_email", "").isEmpty()) {
+            ed.putString("acct_email", em)
+                    .putBoolean("acct_logged_in", true);
+            if (pf.getString("acct_name", "").isEmpty()) {
+                ed.putString("acct_name",
+                        em.contains("@")
+                                ? em.substring(0, em.indexOf('@'))
+                                : em);
+            }
+        }
+        ed.apply();
+    }
+
+    /** After server register/login: mirror into the local
+     *  record (PRO binding + offline local login), mark linked. */
+    private void stampServerLocal(String name, String em, String pw) {
+        SharedPreferences pf = prefs();
+        boolean same = em.equalsIgnoreCase(
+                pf.getString("acct_email", ""));
+        String keepName = same
+                && !pf.getString("acct_name", "").isEmpty()
+                ? pf.getString("acct_name", "") : name;
+        String salt = Account.newSalt();
+        String hash = Account.hashPassword(pw, salt);
+        String q = same ? pf.getString("acct_q", "") : "";
+        String qSalt = same ? pf.getString("acct_q_salt", "") : "";
+        String qHash = same ? pf.getString("acct_q_hash", "") : "";
+        stampAccount(pf.edit()
+                .putString("acct_name", keepName)
+                .putString("acct_email", em)
+                .putString("acct_salt", salt)
+                .putString("acct_hash", hash)
+                .putString("acct_q", q)
+                .putString("acct_q_salt", qSalt)
+                .putString("acct_q_hash", qHash)
+                .putString("server_email", em)
+                .putString("server_linked", em)
+                .putBoolean("server_logged_in", true)
+                .putBoolean("acct_logged_in", true),
+                keepName, em, salt, hash, q, qSalt, qHash)
+                .apply();
+        loginSucceeded();
+    }
+
+    private boolean serverLinked() {
+        String em = accountEmail();
+        return !em.isEmpty() && em.equalsIgnoreCase(
+                prefs().getString("server_linked", ""));
+    }
+
+    /** Local account exists but no server account yet: offer
+     *  migration once a day, never blocking the app. */
+    private void maybePromptServerMigration() {
+        if (!hasAccount() || serverLinked() || !hasInternet()
+                || gateState() != Account.GATE_ENTER
+                || isFinishing() || isDestroyed()) return;
+        long last = prefs().getLong("server_prompt_ms", 0L);
+        if (System.currentTimeMillis() - last < 24L * 3600 * 1000) {
+            return;
+        }
+        prefs().edit().putLong("server_prompt_ms",
+                System.currentTimeMillis()).apply();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(10), dp(20), dp(6));
+        box.addView(mutedLabel(T("គណនីចាស់របស់អ្នកនៅលើទូរស័ព្ទនេះ។ បង្កើតគណនី Server ដើម្បីចូលបានគ្រប់ទូរស័ព្ទ។")));
+        final EditText pwField =
+                passwordField(T("បញ្ចូលពាក្យសម្ងាត់"));
+        box.addView(passwordRow(pwField));
+        final String em = accountEmail();
+        final String name = prefs().getString("acct_name", "");
+        new AlertDialog.Builder(this)
+                .setTitle(T("បង្កើតគណនី Server"))
+                .setView(box)
+                .setPositiveButton(T("បង្កើតគណនី Server"),
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d, int w) {
+                        final String pw =
+                                pwField.getText().toString();
+                        ServerAuth.register(em, pw,
+                                new ServerAuth.Done() {
+                            @Override public void run(
+                                    boolean ok, String error) {
+                                if (ok) {
+                                    stampServerLocal(name, em, pw);
+                                    toast(T("បានបង្កើតគណនីហើយ សូមស្វាគមន៍!"));
+                                } else {
+                                    // Maybe already registered:
+                                    // try login with same password.
+                                    ServerAuth.login(em, pw,
+                                            new ServerAuth.Done() {
+                                        @Override public void run(
+                                                boolean ok2,
+                                                String e2) {
+                                            if (ok2) {
+                                                stampServerLocal(
+                                                        name, em, pw);
+                                                toast(T("បានចូលគណនីហើយ"));
+                                            } else {
+                                                toast(T("គណនី Server មិនបានទេ សាកម្តងទៀត"));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton(T("ក្រោយ"), null)
+                .show();
     }
 
     private boolean hasAccount() {
@@ -747,6 +876,8 @@ public class MainActivity extends Activity {
             getWindow().setNavigationBarColor(NAVY);
         } catch (Exception ignored) { }
         setContentView(root);
+        ServerAuth.init(this);
+        adoptCachedServerUser();
         registerNoisyReceiver();
         registerPredictiveBack();
         cleanupTempFilesAsync();
@@ -785,6 +916,7 @@ public class MainActivity extends Activity {
             openTool(currentOp, true);
         } else {
             goHome();
+            maybePromptServerMigration();
         }
     }
 
@@ -3757,20 +3889,57 @@ public class MainActivity extends Activity {
                 String pw = pass.getText().toString();
                 if (loginMode) {
                     if (loginLocked()) return;
-                    boolean ok = hasAccount() && accountIntegrityOk()
-                            && em.equalsIgnoreCase(pf.getString("acct_email", ""))
-                            && Account.verify(pw, pf.getString("acct_salt", ""),
+                    final boolean localOk = hasAccount()
+                            && accountIntegrityOk()
+                            && em.equalsIgnoreCase(
+                                    pf.getString("acct_email", ""))
+                            && Account.verify(pw,
+                                    pf.getString("acct_salt", ""),
                                     pf.getString("acct_hash", ""));
-                    if (!ok) {
-                        loginFailed();
-                        toast(T("អ៊ីមែល ឬពាក្យសម្ងាត់មិនត្រឹមត្រូវទេ។")); return;
+                    if (!hasInternet()) {
+                        // Offline: cached/local login only.
+                        if (!localOk) {
+                            loginFailed();
+                            toast(T("អ៊ីមែល ឬពាក្យសម្ងាត់មិនត្រឹមត្រូវទេ។"));
+                            return;
+                        }
+                        loginSucceeded();
+                        migratePasswordHash(pw);
+                        pf.edit().putBoolean("acct_logged_in", true)
+                                .apply();
+                        toast(T("បានចូលគណនីហើយ"));
+                        updateProBadge();
+                        goHome();
+                        return;
                     }
-                    loginSucceeded();
-                    migratePasswordHash(pw);
-                    pf.edit().putBoolean("acct_logged_in", true).apply();
-                    toast(T("បានចូលគណនីហើយ"));
-                    updateProBadge();
-                    goHome();
+                    // Server account first (any phone), local
+                    // record as fallback if the server rejects
+                    // but this phone's account matches.
+                    ServerAuth.login(em, pw, new ServerAuth.Done() {
+                        @Override public void run(boolean ok,
+                                                  String error) {
+                            if (ok) {
+                                stampServerLocal(
+                                        pf.getString("acct_name", ""),
+                                        em, pw);
+                                toast(T("បានចូលគណនីហើយ"));
+                                updateProBadge();
+                                goHome();
+                            } else if (localOk) {
+                                loginSucceeded();
+                                migratePasswordHash(pw);
+                                pf.edit().putBoolean(
+                                        "acct_logged_in", true).apply();
+                                toast(T("បានចូលគណនីហើយ"));
+                                updateProBadge();
+                                goHome();
+                                maybePromptServerMigration();
+                            } else {
+                                loginFailed();
+                                toast(T("អ៊ីមែល ឬពាក្យសម្ងាត់មិនត្រឹមត្រូវទេ។"));
+                            }
+                        }
+                    });
                     return;
                 }
                 if (hasAccount()) {
@@ -3795,26 +3964,58 @@ public class MainActivity extends Activity {
                     toast(T("សូមបំពេញសំណួរ និងចម្លើយទាំងពីរ ឬទុកទទេទាំងពីរ"));
                     return;
                 }
-                String salt = Account.newSalt();
-                String hash = Account.hashPassword(pw, salt);
-                String qSalt = q.isEmpty() ? "" : Account.newSalt();
-                String qHash = q.isEmpty() ? ""
-                        : Account.hashPassword(a, qSalt);
-                stampAccount(pf.edit()
-                        .putString("acct_name", name)
-                        .putString("acct_email", em)
-                        .putString("acct_salt", salt)
-                        .putString("acct_hash", hash)
-                        .putString("acct_q", q)
-                        .putString("acct_q_salt", qSalt)
-                        .putString("acct_q_hash", qHash)
-                        .putLong("acct_created_ms", System.currentTimeMillis())
-                        .putBoolean("acct_logged_in", true),
-                        name, em, salt, hash, q, qSalt, qHash)
-                        .apply();
-                loginSucceeded();
-                toast(T("បានបង្កើតគណនីហើយ សូមស្វាគមន៍!"));
-                goHome();
+                final String qF = q;
+                final String aF = a;
+                final Runnable localRegister = new Runnable() {
+                    @Override public void run() {
+                        String salt = Account.newSalt();
+                        String hash = Account.hashPassword(pw, salt);
+                        String qSalt = qF.isEmpty() ? ""
+                                : Account.newSalt();
+                        String qHash = qF.isEmpty() ? ""
+                                : Account.hashPassword(aF, qSalt);
+                        stampAccount(pf.edit()
+                                .putString("acct_name", name)
+                                .putString("acct_email", em)
+                                .putString("acct_salt", salt)
+                                .putString("acct_hash", hash)
+                                .putString("acct_q", qF)
+                                .putString("acct_q_salt", qSalt)
+                                .putString("acct_q_hash", qHash)
+                                .putLong("acct_created_ms",
+                                        System.currentTimeMillis())
+                                .putBoolean("acct_logged_in", true),
+                                name, em, salt, hash, qF, qSalt, qHash)
+                                .apply();
+                        loginSucceeded();
+                        toast(T("បានបង្កើតគណនីហើយ សូមស្វាគមន៍!"));
+                        goHome();
+                    }
+                };
+                if (!hasInternet()) {
+                    // Offline: local now, server migration later.
+                    localRegister.run();
+                    return;
+                }
+                ServerAuth.register(em, pw, new ServerAuth.Done() {
+                    @Override public void run(boolean ok,
+                                              String error) {
+                        if (ok) {
+                            stampServerLocal(name, em, pw);
+                            prefs().edit().putLong("acct_created_ms",
+                                    System.currentTimeMillis()).apply();
+                            toast(T("បានបង្កើតគណនីហើយ សូមស្វាគមន៍!"));
+                            goHome();
+                        } else if (error != null && error
+                                .toLowerCase(java.util.Locale.US)
+                                .contains("already")) {
+                            toast(T("គណនីមានរួចហើយ សូមចូលគណនី។"));
+                            showAuthScreen(true);
+                        } else {
+                            toast(T("គណនី Server មិនបានទេ សាកម្តងទៀត"));
+                        }
+                    }
+                });
             }
         }));
         if (!hasAccount()) {
@@ -3836,15 +4037,31 @@ public class MainActivity extends Activity {
                         showLanguageScreen();
                     }
                 }));
-        if (loginMode && hasAccount()) {
+        if (loginMode) {
             form.addView(actionButton(T("ភ្លេចពាក្យសម្ងាត់?"),
                     T("ភ្លេចពាក្យសម្ងាត់?"), new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    showForgotPassword();
+                    String em = email.getText().toString().trim();
+                    if (hasInternet()
+                            && Account.isValidEmail(em)) {
+                        ServerAuth.resetPassword(em,
+                                new ServerAuth.Done() {
+                            @Override public void run(boolean ok,
+                                                      String error) {
+                                toast(ok
+                                        ? T("ផ្ញើអ៊ីមែលកំណត់ពាក្យសម្ងាត់ថ្មីហើយ")
+                                        : T("គណនី Server មិនបានទេ សាកម្តងទៀត"));
+                            }
+                        });
+                    } else if (hasAccount()) {
+                        showForgotPassword();
+                    } else {
+                        toast(T("អ៊ីមែលមិនត្រឹមត្រូវទេ សូមពិនិត្យម្តងទៀត។"));
+                    }
                 }
             }));
         }
-        form.addView(mutedLabel(T("គណនីនៅលើទូរស័ព្ទនេះប៉ុណ្ណោះ")));
+        form.addView(mutedLabel(T("គណនី Server — ចូលបានគ្រប់ទូរស័ព្ទ")));
         col.addView(form);
         toolView = sv;
         content.addView(toolView);
@@ -3958,7 +4175,10 @@ public class MainActivity extends Activity {
 
     /** Delete the local account record + local PRO; files stay. */
     private void resetLocalAccount() {
+        ServerAuth.signOut();
         prefs().edit()
+                .remove("server_email").remove("server_linked")
+                .putBoolean("server_logged_in", false)
                 .remove("acct_name").remove("acct_email")
                 .remove("acct_salt").remove("acct_hash")
                 .remove("acct_hmac").remove("acct_q")
@@ -4305,7 +4525,10 @@ public class MainActivity extends Activity {
             acct.addView(actionButton(T("ចេញពីគណនី (Log out)"),
                     T("ចេញពីគណនី (Log out)"), new View.OnClickListener() {
                         @Override public void onClick(View v) {
-                            pf.edit().putBoolean("acct_logged_in", false).apply();
+                            ServerAuth.signOut();
+                            pf.edit().putBoolean("acct_logged_in", false)
+                                    .putBoolean("server_logged_in", false)
+                                    .apply();
                             toast(T("បានចេញពីគណនីហើយ"));
                             updateProBadge();
                             showAuthScreen(true);
@@ -4354,7 +4577,7 @@ public class MainActivity extends Activity {
                         }
                     }));
         }
-        acct.addView(mutedLabel(T("គណនីនៅលើទូរស័ព្ទនេះប៉ុណ្ណោះ")));
+        acct.addView(mutedLabel(T("គណនី Server — ចូលបានគ្រប់ទូរស័ព្ទ")));
         col.addView(acct);
 
         // --- Watch Ads: 3 rewarded ads -> PRO 24h ---
