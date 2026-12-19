@@ -40,7 +40,7 @@ jobs:
             $S/LiveDsp.java $S/OutputNames.java $S/ToolFiles.java \
             $S/ProLogic.java $S/LivePreview.java $S/Mp3Encoder.java \
             $S/FileLogic.java tests/TestMain.java
-          java -cp "/tmp/test-classes:$JAR" TestMain > /tmp/test-out.txt; rc=$?; grep -E "^FAIL|RESULT" /tmp/test-out.txt; tail -5 /tmp/test-out.txt; exit $rc
+          set +e; java -cp "/tmp/test-classes:$JAR" TestMain > /tmp/test-out.txt; rc=$?; grep -E "^FAIL|RESULT" /tmp/test-out.txt; tail -5 /tmp/test-out.txt; exit $rc
       - name: Decode signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
