@@ -670,6 +670,16 @@ public class MainActivity extends Activity {
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
         subtitleView = subtitle;
+        // Tap version line: short ads diagnostics (banner
+        // state + last error), UI stays clean otherwise.
+        subtitle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                toast("v1.22 internet=" + hasInternet()
+                        + " pro=" + isPro() + " "
+                        + (ads == null ? "ads=none"
+                                : ads.diagnostics()));
+            }
+        });
         root.addView(subtitle);
 
         bannerView = makeAdBanner();
@@ -808,6 +818,9 @@ public class MainActivity extends Activity {
         if (!show) {
             bannerView.setVisibility(View.GONE);
             if (ads != null) ads.detachBanner();
+        } else if (ads != null && bannerContainer != null) {
+            ads.attachBanner(bannerContainer);
+            ads.reloadBanner();
         }
     }
 
@@ -1244,23 +1257,26 @@ public class MainActivity extends Activity {
     private void ensureAdsAndBillingInner() {
         if (gateState() != Account.GATE_ENTER) return;
         if (!hasInternet()) return; // retry when online
-        if (adsBillingStarted) {
-            // Already initialised once: only re-attach banner.
-            if (ads != null && bannerContainer != null && !isPro()) {
-                ads.attachBanner(bannerContainer);
-            }
-            return;
-        }
-        adsBillingStarted = true;
         if (ads == null) ads = new AdsManager(this);
         if (bannerContainer != null && !isPro()) {
             ads.attachBanner(bannerContainer);
         }
-        ads.init(false, new AdsManager.Ready() {
-            @Override public void run(boolean adsAllowed) {
-                updateProBadge();
-            }
-        });
+        // v1.22: do NOT latch "started" before consent/init
+        // succeeds — one consent failure used to mean ads
+        // (and the banner) never retried all session.
+        // AdsManager throttles consent retries itself.
+        if (!ads.isInitialized()) {
+            ads.init(false, new AdsManager.Ready() {
+                @Override public void run(boolean adsAllowed) {
+                    updateProBadge();
+                    if (ads != null) ads.reloadBanner();
+                }
+            });
+        } else {
+            ads.reloadBanner();
+        }
+        if (adsBillingStarted) return; // billing starts once
+        adsBillingStarted = true;
         if (billing == null) {
             billing = new BillingManager(this, new BillingManager.Listener() {
                 @Override public void onOwnership(boolean owned,
@@ -1484,12 +1500,20 @@ public class MainActivity extends Activity {
                 if (n == null) return false;
                 android.net.NetworkCapabilities c =
                         cm.getNetworkCapabilities(n);
-                return c != null && (c.hasTransport(
+                // VPN counts too (Lyly may use one): an active
+                // network with INTERNET capability is online,
+                // whatever the transport.
+                return c != null && (c.hasCapability(
+                        android.net.NetworkCapabilities
+                                .NET_CAPABILITY_INTERNET)
+                        || c.hasTransport(
                         android.net.NetworkCapabilities.TRANSPORT_WIFI)
                         || c.hasTransport(
                         android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
                         || c.hasTransport(
-                        android.net.NetworkCapabilities.TRANSPORT_ETHERNET));
+                        android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+                        || c.hasTransport(
+                        android.net.NetworkCapabilities.TRANSPORT_VPN));
             }
             android.net.NetworkInfo info = cm.getActiveNetworkInfo();
             return info != null && info.isConnected();

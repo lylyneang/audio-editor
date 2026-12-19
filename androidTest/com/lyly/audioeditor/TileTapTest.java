@@ -75,6 +75,21 @@ public class TileTapTest {
     }
 
     @Test
+    public void bannerTestAdLoads() {
+        // v1.22: banner never showed. Google TEST banner must
+        // actually load on the emulator (online, Free user).
+        UiObject2 tile = device.wait(
+                Until.findObject(By.desc("Trim")), 20000);
+        assertNotNull("Home did not open", tile);
+        UiObject2 ad = device.wait(
+                Until.findObject(By.textContains("Test")), 90000);
+        if (ad == null) {
+            ad = device.findObject(By.descContains("Test"));
+        }
+        assertNotNull("Test banner did not load/show", ad);
+    }
+
+    @Test
     public void mergePickButtonVisibleAndOpensPicker() {
         UiObject2 tile = device.wait(
                 Until.findObject(By.desc("Merge")), 20000);

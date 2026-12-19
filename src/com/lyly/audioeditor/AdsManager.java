@@ -71,6 +71,22 @@ public final class AdsManager {
     private FrameLayout bannerParent;
     private boolean bannerLoaded;
     private boolean bannerLoading;
+    // v1.22 banner never showed: failure was swallowed and
+    // the collapsed slot never retried. Keep the last error
+    // for diagnostics and retry with backoff while attached.
+    private String lastBannerError = "";
+    private int bannerFailCount;
+    private final android.os.Handler bannerHandler =
+            new android.os.Handler(
+                    android.os.Looper.getMainLooper());
+    private final Runnable bannerRetry = new Runnable() {
+        @Override public void run() {
+            if (bannerParent != null && initialized
+                    && !bannerLoaded) {
+                loadBanner();
+            }
+        }
+    };
     private InterstitialAd interstitial;
     private boolean interstitialLoading;
     private long interstitialFailMs;
@@ -142,6 +158,14 @@ public final class AdsManager {
                     @Override public void onConsentInfoUpdateFailure(
                             FormError error) {
                         consentInFlight = false;
+                        lastBannerError = "consent "
+                                + (error == null ? "?"
+                                        : error.getErrorCode()
+                                                + " "
+                                                + error.getMessage());
+                        Log.d("AudioEditorAds",
+                                "consent update failed: "
+                                        + lastBannerError);
                         startAds(consent);
                     }
                 });
@@ -163,6 +187,7 @@ public final class AdsManager {
         if (initialized) { drainReady(true); return; }
         initialized = true;
         MobileAds.initialize(activity, status -> {
+            Log.d("AudioEditorAds", "MobileAds init: " + status);
             loadBanner();
             loadInterstitial();
             loadRewarded();
@@ -214,6 +239,10 @@ public final class AdsManager {
                 @Override public void onAdLoaded() {
                     bannerLoading = false;
                     bannerLoaded = true;
+                    bannerFailCount = 0;
+                    lastBannerError = "";
+                    bannerHandler.removeCallbacks(bannerRetry);
+                    Log.d("AudioEditorAds", "banner loaded");
                     if (bannerParent != null) {
                         bannerParent.setVisibility(
                                 android.view.View.VISIBLE);
@@ -222,11 +251,25 @@ public final class AdsManager {
                 @Override public void onAdFailedToLoad(LoadAdError e) {
                     bannerLoading = false;
                     bannerLoaded = false;
+                    bannerFailCount++;
+                    lastBannerError = e == null ? "?"
+                            : e.getCode() + " " + e.getMessage();
+                    Log.d("AudioEditorAds", "banner failed #"
+                            + bannerFailCount + ": "
+                            + lastBannerError);
                     // Collapse slot: failed/slow banner must
-                    // never leave a blocking strip.
+                    // never leave a blocking strip — but retry
+                    // in the background (15s,30s,60s,120s cap)
+                    // so one slow-internet failure is not
+                    // "banner never shows" for the whole session.
                     if (bannerParent != null) {
                         bannerParent.setVisibility(
                                 android.view.View.GONE);
+                        long delay = Math.min(120000L,
+                                15000L << Math.min(3,
+                                        bannerFailCount - 1));
+                        bannerHandler.removeCallbacks(bannerRetry);
+                        bannerHandler.postDelayed(bannerRetry, delay);
                     }
                 }
             });
@@ -250,6 +293,7 @@ public final class AdsManager {
 
     /** Remove the banner (PRO / auth screen): no ad over login. */
     public void detachBanner() {
+        bannerHandler.removeCallbacks(bannerRetry);
         if (banner != null && banner.getParent() != null) {
             ((ViewGroup) banner.getParent()).removeView(banner);
         }
@@ -266,12 +310,38 @@ public final class AdsManager {
     private void loadBanner() {
         if (banner == null || bannerLoading || bannerLoaded) return;
         bannerLoading = true;
+        Log.d("AudioEditorAds", "banner loadAd");
         banner.loadAd(new AdRequest.Builder().build());
+    }
+
+    /** Reload on resume/home: init if needed, else load. */
+    public void reloadBanner() {
+        if (bannerLoaded || bannerLoading) return;
+        if (!initialized) {
+            init(false, null);
+            return;
+        }
+        loadBanner();
+    }
+
+    public boolean bannerLoaded() { return bannerLoaded; }
+
+    /** Short diagnostics for the version-line tap. */
+    public String diagnostics() {
+        return "init=" + initialized
+                + " consent=" + canRequestAds()
+                + " banner=" + (bannerLoaded ? "loaded"
+                        : bannerLoading ? "loading" : "none")
+                + (lastBannerError.isEmpty() ? ""
+                        : " err=" + lastBannerError);
     }
 
     public void bannerPause() { if (banner != null) banner.pause(); }
     public void bannerResume() { if (banner != null) banner.resume(); }
-    public void bannerDestroy() { if (banner != null) banner.destroy(); }
+    public void bannerDestroy() {
+        bannerHandler.removeCallbacks(bannerRetry);
+        if (banner != null) banner.destroy();
+    }
 
     // ---- Interstitial (frequency capped by caller, Free plan) ----
     public void loadInterstitial() {
