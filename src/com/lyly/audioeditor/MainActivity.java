@@ -791,8 +791,13 @@ public class MainActivity extends Activity {
         if (bannerView == null) return;
         boolean show = shellVisible && hasInternet()
                 && gateState() == Account.GATE_ENTER && !isPro();
-        bannerView.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (!show && ads != null) ads.detachBanner();
+        // Banner waits for internet in background: slot stays
+        // collapsed until an ad actually loads (AdsManager
+        // makes it visible onAdLoaded). Never blocks app.
+        if (!show) {
+            bannerView.setVisibility(View.GONE);
+            if (ads != null) ads.detachBanner();
+        }
     }
 
     /** Refresh PRO badge/banner when rewarded 24h expires. */
