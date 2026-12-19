@@ -1568,7 +1568,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(final View v) {
                 if (premium && !hasInternet()) {
                     // Clear message, never silent nothing.
-                    toast(T("គ្មាន Internet — មុខងារ PRO បិទ"));
+                    toast(T("ត្រូវការ Internet"));
                     refreshPremiumTiles();
                     return;
                 }

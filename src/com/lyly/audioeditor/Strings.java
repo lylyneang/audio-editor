@@ -38,7 +38,7 @@ public final class Strings {
   }
  }
  static {
-  M.put("គ្មាន Internet — មុខងារ PRO បិទ", new String[]{"No internet — PRO features are closed","Tidak ada internet — fitur PRO ditutup","无网络 — PRO 功能已关闭","Không có internet — tính năng PRO đã đóng","ไม่มีอินเทอร์เน็ต — ฟีเจอร์ PRO ปิดอยู่","인터넷 없음 — PRO 기능이 닫혀 있습니다","インターネットなし — PRO 機能は閉じています","Pas d'internet — les fonctions PRO sont fermées"});
+  M.put("ត្រូវការ Internet", new String[]{"Internet required","Perlu internet","需要网络","Cần internet","ต้องใช้อินเทอร์เน็ต","인터넷이 필요합니다","インターネットが必要です","Internet requis"});
   M.put("កែសម្លេងចុងក្រោយ", new String[]{"Final sound polish","Polesan suara akhir","最终音质处理","Chỉnh âm cuối","ปรับเสียงสุดท้าย","최종 사운드 다듬기","最終サウンド仕上げ","Finition sonore"});
   M.put("ស្រាល", new String[]{"Light","Ringan","轻","Nhẹ","เบา","약하게","弱","Léger"});
   M.put("មធ្យម", new String[]{"Medium","Sedang","中","Vừa","ปานกลาง","보통","中","Moyen"});
