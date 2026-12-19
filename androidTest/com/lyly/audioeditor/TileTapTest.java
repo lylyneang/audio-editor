@@ -175,24 +175,23 @@ public class TileTapTest {
         }
         assertNotNull("Save as text button not found", save);
         save.click();
-        // Save progress dialog shows, then success replaces it.
+        // Save progress shows, then the finished panel replaces
+        // it: title Saved, finished .txt file below, Exit button.
         UiObject2 done = device.wait(
-                Until.findObject(By.textContains("Success")), 20000);
-        if (done == null) {
-            done = device.findObject(By.textContains("Outputs"));
-        }
-        assertNotNull("Save did not finish (no success dialog)", done);
+                Until.findObject(By.text("Saved")), 20000);
+        assertNotNull("Saved panel did not show", done);
+        assertNotNull("Finished file not listed on saved panel",
+                device.findObject(By.textContains(".txt")));
         assertTrue("Save progress still showing after done",
                 device.findObject(By.desc("Save progress")) == null);
-        UiObject2 stay = device.findObject(By.textContains("STAY"));
-        if (stay == null) stay = device.findObject(
-                By.textContains("Stay"));
-        if (stay != null) stay.click();
+        UiObject2 exit = device.findObject(By.textContains("EXIT"));
+        if (exit == null) exit = device.findObject(
+                By.textContains("Exit"));
+        assertNotNull("Exit button missing on saved panel", exit);
+        exit.click();
         device.waitForIdle(1000);
-        // Leaving works again after saving finished.
-        device.pressBack();
         boolean home = device.wait(
                 Until.findObject(By.desc("Trim")), 10000) != null;
-        assertTrue("Back to home blocked after save finished", home);
+        assertTrue("Exit did not leave to home", home);
     }
 }

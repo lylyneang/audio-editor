@@ -1784,6 +1784,68 @@ public class MainActivity extends Activity {
         });
     }
 
+    /**
+     * Finished panel (v1.22, Lyly): after saving completes,
+     * title «រក្សាទុករួច», the finished file(s) below (tap to
+     * play/open), and an Exit button «ចាកចេញ» — the way out.
+     * Not cancelable: during saving progress cannot exit, and
+     * this panel is left only via Exit (back to home).
+     */
+    private void showSavedPanel(final List<File> done) {
+        if (isFinishing() || isDestroyed()) return;
+        // Result plays immediately (audio only).
+        if (done != null && !done.isEmpty()
+                && FileLogic.shouldAutoplay(done.get(0).getName())) {
+            playPreview(SimpleFileProvider.uriFor(done.get(0)), 0);
+        }
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setPadding(dp(20), dp(8), dp(20), dp(8));
+        if (done != null) for (final File f : done) {
+            final boolean audio =
+                    FileLogic.shouldAutoplay(f.getName());
+            Button row = smallBtn(
+                    (audio ? T("ចាក់") + "  " : "") + f.getName(),
+                    f.getName(),
+                    new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (audio) {
+                        playPreview(SimpleFileProvider.uriFor(f), 0);
+                    } else {
+                        try {
+                            Intent i = new Intent(Intent.ACTION_VIEW);
+                            i.setDataAndType(
+                                    SimpleFileProvider.uriFor(f),
+                                    mimeFor(f));
+                            i.addFlags(Intent
+                                    .FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(i);
+                        } catch (Exception e) {
+                            toast(f.getName());
+                        }
+                    }
+                }
+            });
+            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            rows.addView(row);
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(T("រក្សាទុករួច"))
+                .setView(rows)
+                .setCancelable(false)
+                .setPositiveButton(T("ចាកចេញ"),
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d, int w) {
+                        goHome();
+                    }
+                })
+                .create();
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.show();
+    }
+
     private void toast(String msg) {
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
     }
@@ -5211,58 +5273,7 @@ public class MainActivity extends Activity {
                                 refreshOutputs();
                             }
                         } else {
-                            // Done -> listen immediately (audio
-                            // only: .txt/.mp4 never autoplay).
-                            if (done != null && !done.isEmpty()
-                                    && FileLogic.shouldAutoplay(
-                                            done.get(0).getName()))
-                                playPreview(SimpleFileProvider.uriFor(done.get(0)), 0);
-                            StringBuilder sb = new StringBuilder(T("រួចហើយ! ឯកសារនៅក្នុង Outputs៖\n"));
-                            if (done != null) for (File f : done) sb.append("• ").append(f.getName()).append("\n");
-                            AlertDialog.Builder builder =
-                                    new AlertDialog.Builder(MainActivity.this)
-                                    .setTitle(T("ជោគជ័យ"))
-                                    .setMessage(sb.toString());
-                            if (done != null && done.size() > 1) {
-                                // Every piece playable immediately
-                                // (Split): one short play row each.
-                                LinearLayout rows = new LinearLayout(
-                                        MainActivity.this);
-                                rows.setOrientation(LinearLayout.VERTICAL);
-                                rows.setPadding(dp(16), dp(4), dp(16), dp(4));
-                                for (final File f : done) {
-                                    if (!FileLogic.shouldAutoplay(
-                                            f.getName())) continue;
-                                    rows.addView(smallBtn(
-                                            T("ចាក់") + "  " + f.getName(),
-                                            T("ចាក់ ") + f.getName(),
-                                            new View.OnClickListener() {
-                                        @Override public void onClick(View v) {
-                                            playPreview(SimpleFileProvider
-                                                    .uriFor(f), 0);
-                                        }
-                                    }));
-                                }
-                                builder.setView(rows);
-                            }
-                            builder
-                                    .setPositiveButton(T("មើល Outputs"), new android.content.DialogInterface.OnClickListener() {
-                                        @Override public void onClick(android.content.DialogInterface d, int w) {
-                                            busy(T("បើក Outputs ឯកសារ"));
-                                            showOutputs();
-                                        }
-                                    })
-                                    .setNegativeButton(T("នៅផ្ទាំងនេះ"), null);
-                            if (done != null && !done.isEmpty()
-                                    && FileLogic.shouldAutoplay(
-                                            done.get(0).getName())) {
-                                builder.setNeutralButton(T("ចាក់ភ្លាម"), new android.content.DialogInterface.OnClickListener() {
-                                        @Override public void onClick(android.content.DialogInterface d, int w) {
-                                            playPreview(SimpleFileProvider.uriFor(done.get(0)), 0);
-                                        }
-                                    });
-                            }
-                            builder.show();
+                            showSavedPanel(done);
                         }
                     }
                 });
@@ -6646,19 +6657,7 @@ public class MainActivity extends Activity {
                             }
                             return;
                         }
-                        // Result plays immediately on this screen.
-                        playPreview(SimpleFileProvider
-                                .uriFor(doneFile), 0);
-                        new AlertDialog.Builder(MainActivity.this)
-                                .setTitle(T("ជោគជ័យ"))
-                                .setMessage(T("រួចហើយ! ឯកសារនៅក្នុង Outputs៖\n• ") + doneFile.getName())
-                                .setPositiveButton(T("មើល Outputs"), new android.content.DialogInterface.OnClickListener() {
-                                    @Override public void onClick(android.content.DialogInterface d, int w) {
-                                        busy(T("បើក Outputs ឯកសារ")); showOutputs();
-                                    }
-                                })
-                                .setNegativeButton(T("នៅផ្ទាំងនេះ"), null)
-                                .show();
+                        showSavedPanel(one(doneFile));
                     }
                 });
             }

@@ -1641,6 +1641,15 @@ public class TestMain {
                 if (lang != 0 && v.equals("កំពុងរក្សាទុក")) ok = false;
             }
             check("V122 saving string x10", ok);
+            boolean ok2 = true;
+            for (String k : new String[]{"រក្សាទុករួច", "ចាកចេញ"}) {
+                for (int lang = 0; lang < 10; lang++) {
+                    String v = Strings.tIn(lang, k);
+                    if (v == null || v.isEmpty()) ok2 = false;
+                    if (lang != 0 && v.equals(k)) ok2 = false;
+                }
+            }
+            check("V122 saved panel strings x10", ok2);
             // WAV write reports real progress ending at total.
             final long[] last = {-1, -1};
             final boolean[] mono = {true};
