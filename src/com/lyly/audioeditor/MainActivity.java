@@ -3101,6 +3101,12 @@ public class MainActivity extends Activity {
                 });
                 for (File f : fileList) {
                     meta.add(new long[]{f.length(), f.lastModified()});
+                    // Backfill: every existing output must also
+                    // live in public Music/Movies/Download.
+                    if (prefs().getString("ms_uri_" + f.getName(),
+                            null) == null) {
+                        copyToMediaStore(f);
+                    }
                 }
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
@@ -3120,7 +3126,7 @@ public class MainActivity extends Activity {
                 ? "Outputs" : T("Outputs  •  ឯកសារដែលបង្កើតហើយ")));
         // Short honest label where outputs are listed.
         outputsList.addView(mutedLabel(
-                T("ឯកសារនៅក្នុង Outputs។ លុបកម្មវិធី = លុបឯកសារ។")));
+                "Music / Movies / Download \u00B7 AudioEditor"));
         if (fileList.isEmpty()) {
             outputsList.addView(mutedLabel(T("មិនទាន់មានឯកសារទេ។ ទៅ Create ហើយបង្កើតមួយសិន។")));
             return;
@@ -3315,6 +3321,10 @@ public class MainActivity extends Activity {
     }
 
     private void shareFile(File f) {
+        if (f == null || !f.exists()) {
+            toast(T("ចែករំលែកមិនបានទេ"));
+            return;
+        }
         Uri uri = SimpleFileProvider.uriFor(f);
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType(mimeFor(f));
@@ -4862,10 +4872,16 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 List<File> made = null;
                 String err = null;
+                boolean copyFailed = false;
                 jobSlots.set(slotSnapshot);
                 try {
                     made = job.run();
-                    if (made != null) for (File f : made) copyToMediaStore(f);
+                    // Every output also goes to public
+                    // Music/Movies/Download AudioEditor so
+                    // other apps can use it (Lyly v1.19).
+                    if (made != null) for (File f : made) {
+                        if (!copyToMediaStore(f)) copyFailed = true;
+                    }
                 } catch (Throwable t) {
                     err = t.getMessage();
                     if (err == null || err.trim().isEmpty()) err = t.toString();
@@ -4873,6 +4889,7 @@ public class MainActivity extends Activity {
                 jobSlots.remove();
                 final List<File> done = made;
                 final String e = err;
+                final boolean copyBad = copyFailed;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         dismissProgress(pd);
@@ -4885,6 +4902,9 @@ public class MainActivity extends Activity {
                                 opAtStart != null
                                         && opAtStart.equals(currentOp),
                                 isFinishing() || isDestroyed());
+                        if (copyBad && e == null) {
+                            toast(T("រក្សាទុកទៅឯកសារមិនបានទេ"));
+                        }
                         if (action == FileLogic.JOB_SILENT) return;
                         if (e != null) {
                             if (action == FileLogic.JOB_TOAST) {
@@ -6279,7 +6299,9 @@ public class MainActivity extends Activity {
                         actual = writeFormat(joined, save.out,
                                 save.format);
                     }
-                    copyToMediaStore(actual);
+                    if (!copyToMediaStore(actual)) {
+                        err = T("រក្សាទុកទៅឯកសារមិនបានទេ");
+                    }
                 } catch (Throwable t) {
                     err = t.getMessage();
                 } finally {
@@ -7125,7 +7147,15 @@ public class MainActivity extends Activity {
             final File done = saved;
             safeIo(new Runnable() {
                 @Override public void run() {
-                    copyToMediaStore(done);
+                    if (!copyToMediaStore(done)) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    toast(T("រក្សាទុកទៅឯកសារមិនបានទេ"));
+                                }
+                            }
+                        });
+                    }
                 }
             });
             if (feedback && !isFinishing() && !isDestroyed()) {
@@ -7486,7 +7516,7 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------
-    // MediaStore copy (best-effort)
+    // MediaStore copy (every output, verified)
     // ------------------------------------------------------------------
     /**
      * Copy to Music/Movies/Downloads AudioEditor. Background
@@ -7496,12 +7526,19 @@ public class MainActivity extends Activity {
      * before Android 10 there is no Downloads collection, so
      * the app-folder copy stays primary for .txt.
      */
-    private void copyToMediaStore(File f) {
+    /** Copy + verify, one retry. False = short error to user. */
+    private boolean copyToMediaStore(File f) {
+        if (f == null || !f.exists() || f.length() == 0) return false;
+        if (copyToMediaStoreOnce(f)) return true;
+        return copyToMediaStoreOnce(f);
+    }
+
+    private boolean copyToMediaStoreOnce(File f) {
         try {
             int kind = FileLogic.mediaCollectionFor(f.getName());
             if (kind == FileLogic.COLLECTION_DOWNLOADS
                     && Build.VERSION.SDK_INT < 29) {
-                return;
+                return false; // no Downloads collection pre-10
             }
             deleteMediaStoreCopy(f); // replace, never duplicate
             ContentValues v = new ContentValues();
@@ -7522,7 +7559,7 @@ public class MainActivity extends Activity {
                             ? MediaStore.Downloads.EXTERNAL_CONTENT_URI
                             : MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
             Uri uri = getContentResolver().insert(collection, v);
-            if (uri == null) return;
+            if (uri == null) return false;
             // Remember the copy so Outputs delete removes it too.
             prefs().edit().putString("ms_uri_" + f.getName(),
                     uri.toString()).apply();
@@ -7534,8 +7571,15 @@ public class MainActivity extends Activity {
                 in = new FileInputStream(f);
                 byte[] buf = new byte[65536];
                 int n;
-                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                long written = 0;
+                while ((n = in.read(buf)) > 0) {
+                    os.write(buf, 0, n);
+                    written += n;
+                }
                 os.flush();
+                if (written != f.length()) {
+                    throw new java.io.IOException("short copy");
+                }
             } catch (Throwable t) {
                 try { getContentResolver().delete(uri, null, null); } catch (Throwable ignored) { }
                 throw t;
@@ -7546,12 +7590,15 @@ public class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                try {
-                    getContentResolver().update(uri, done, null, null);
-                } catch (Exception ignored) { }
+                if (getContentResolver().update(uri, done,
+                        null, null) <= 0) {
+                    return false;
+                }
             }
-        } catch (Throwable ignored) {
-            // App-folder copy in Outputs is the primary result.
+            return true;
+        } catch (Throwable t) {
+            Log.d("AudioEditorFiles", "MediaStore copy failed: " + t);
+            return false;
         }
     }
 }

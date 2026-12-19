@@ -1502,6 +1502,14 @@ public class TestMain {
                     && FileLogic.mimeForName("a.txt")
                             .equals("text/plain"));
         }
+        check("v119 every output public collection",
+                FileLogic.mediaCollectionFor("a.wav")
+                        == FileLogic.COLLECTION_AUDIO
+                && FileLogic.mediaCollectionFor("a.m4a")
+                        == FileLogic.COLLECTION_AUDIO
+                && FileLogic.mimeForName("a.wav").equals("audio/wav")
+                && FileLogic.mimeForName("a.mp4").equals("video/mp4")
+                && FileLogic.mimeForName("a.mp3").equals("audio/mpeg"));
         // 59 job completion + autoplay gate
         {
             check("D59 job completion routing",
