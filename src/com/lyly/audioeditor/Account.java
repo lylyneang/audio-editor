@@ -41,12 +41,16 @@ public final class Account {
     public static final int GATE_ENTER = 2;
 
     /**
-     * Pure gate/migration decision: no account -> create first;
-     * account exists but logged out -> login; logged in -> enter.
+     * Pure gate/migration decision (v1.25 offline rule):
+     * a cached logged-in session (local or Firebase server)
+     * always enters, even with no local password record and
+     * no internet -- login once, then use the app offline.
+     * Logged out with an account -> login; no account at
+     * all -> create first.
      */
     public static int gateState(boolean hasAccount, boolean loggedIn) {
-        if (!hasAccount) return GATE_CREATE;
-        return loggedIn ? GATE_ENTER : GATE_LOGIN;
+        if (loggedIn) return GATE_ENTER;
+        return hasAccount ? GATE_LOGIN : GATE_CREATE;
     }
 
     /** True when the trimmed value looks like a valid email address. */

@@ -68,10 +68,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp build/outputs/apk/release/*.apk AudioEditor-v1.24-code25-20261220.apk
-          cp build/outputs/bundle/release/*.aab AudioEditor-v1.24-code25-20261220.aab
-          ls -l AudioEditor-v1.24-code25-20261220.apk AudioEditor-v1.24-code25-20261220.aab
-          gh release create v1.24-code25 AudioEditor-v1.24-code25-20261220.apk AudioEditor-v1.24-code25-20261220.aab --title "Audio Editor v1.24 code25" --notes "TEST AdMob IDs. v1.24: Firebase email verification - register sends verification email, account screen shows verified/unverified with RESEND + CHECK AGAIN, existing users prompted at next login, app never locked, Server PRO (proGrants) applies only when email verified." || gh release upload v1.24-code25 AudioEditor-v1.24-code25-20261220.apk AudioEditor-v1.24-code25-20261220.aab --clobber
+          cp build/outputs/apk/release/*.apk AudioEditor-v1.25-code26-20261220.apk
+          cp build/outputs/bundle/release/*.aab AudioEditor-v1.25-code26-20261220.aab
+          ls -l AudioEditor-v1.25-code26-20261220.apk AudioEditor-v1.25-code26-20261220.aab
+          gh release create v1.25-code26 AudioEditor-v1.25-code26-20261220.apk AudioEditor-v1.25-code26-20261220.aab --title "Audio Editor v1.25 code26" --notes "TEST AdMob IDs. v1.25: login once, use offline - cached verified session opens the app with no internet and no forced re-login, normal work screens open offline, cached PRO grant (Server/subscription/Watch-Ads) opens PRO work screens and saves directly offline, Free PRO tiles/save still need internet for ads. Hardening: domain-separated HMAC for cached Server PRO (no tag transplant), no client PRO test toggle, Play purchase must be PURCHASED pro_monthly with signature, Server PRO rechecked online on resume so revoked grants are removed." || gh release upload v1.25-code26 AudioEditor-v1.25-code26-20261220.apk AudioEditor-v1.25-code26-20261220.aab --clobber
 
   tile-tap-test:
     runs-on: ubuntu-latest

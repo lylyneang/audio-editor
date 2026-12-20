@@ -310,16 +310,22 @@ public final class BillingManager implements PurchasesUpdatedListener {
         boolean pending = false;
         if (purchases != null) {
             for (Purchase p : purchases) {
-                if (!p.getProducts().contains(AdsConfig.PRO_PRODUCT_ID)) {
-                    continue;
-                }
-                if (p.getPurchaseState()
-                        == Purchase.PurchaseState.PENDING) {
+                boolean hasProduct = p.getProducts()
+                        .contains(AdsConfig.PRO_PRODUCT_ID);
+                if (ProLogic.purchasePending(hasProduct,
+                        p.getPurchaseState())) {
                     pending = true;
                     continue;
                 }
-                if (p.getPurchaseState()
-                        != Purchase.PurchaseState.PURCHASED) {
+                // v1.25 hardening: only a PURCHASED
+                // pro_monthly with Play signature + original
+                // JSON grants PRO; anything else is ignored.
+                if (!ProLogic.purchaseGrantsPro(hasProduct,
+                        p.getPurchaseState(),
+                        p.getSignature() != null
+                                && !p.getSignature().isEmpty(),
+                        p.getOriginalJson() != null
+                                && !p.getOriginalJson().isEmpty())) {
                     continue;
                 }
                 owned = true;

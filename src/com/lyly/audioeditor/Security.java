@@ -182,12 +182,24 @@ public final class Security {
                 untilMs + "|" + norm(email), tagHex);
     }
 
-    public static String proTestTag(String email) {
-        return tag("pro_test", "on|" + norm(email));
+    /**
+     * Server-grant PRO tag, domain-separated from the
+     * Watch-Ads pro_until tag (v1.25 hardening): a tag
+     * earned one way can never be transplanted into the
+     * other cache slot. Email-bound + expiry-bound.
+     * There is deliberately NO client PRO test toggle:
+     * the old pro_test helpers were removed in v1.25.
+     */
+    public static String serverProTag(long untilMs, String email) {
+        return tag("server_pro_until",
+                untilMs + "|" + norm(email));
     }
 
-    public static boolean proTestValid(String email, String tagHex) {
-        return verifyTag("pro_test", "on|" + norm(email), tagHex);
+    public static boolean serverProValid(long untilMs,
+                                         String email,
+                                         String tagHex) {
+        return untilMs > 0 && verifyTag("server_pro_until",
+                untilMs + "|" + norm(email), tagHex);
     }
 
     // ---- PRO subscription (Play Billing pro_monthly) ----

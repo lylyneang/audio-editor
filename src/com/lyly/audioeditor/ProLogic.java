@@ -334,6 +334,55 @@ public final class ProLogic {
         return left <= 0 ? 0 : (left + 999) / 1000;
     }
 
+    // ---- v1.25 hardening: Play purchase verification ----
+    // PurchaseState values mirror Play Billing:
+    // 0 UNSPECIFIED, 1 PURCHASED, 2 PENDING. PRO is granted
+    // only for our product in PURCHASED state carrying a
+    // Play signature + original JSON (a forged/empty
+    // purchase object never grants). Full server-side
+    // purchase-token verification needs a backend + Play
+    // Developer API; until then Play Billing on-device is
+    // the source of truth and ownership is re-queried on
+    // launch/resume so cancel/refund removes PRO.
+
+    public static boolean purchaseGrantsPro(
+            boolean hasProProduct, int purchaseState,
+            boolean hasSignature, boolean hasOriginalJson) {
+        return hasProProduct && purchaseState == 1
+                && hasSignature && hasOriginalJson;
+    }
+
+    /** Pending settlement: keep current state, no grant. */
+    public static boolean purchasePending(
+            boolean hasProProduct, int purchaseState) {
+        return hasProProduct && purchaseState == 2;
+    }
+
+    // ---- v1.25: login once, use offline (cached session) ----
+    // Lyly rule (both apps): after one login, no internet
+    // must still enter and use the app from the cached
+    // session. Normal work screens open offline for every
+    // logged-in user; PRO work screens also open offline
+    // when a cached PRO grant (Server grant / subscription
+    // / Watch-Ads 24h) is active. Free PRO-feature tiles
+    // stay closed offline with the Internet message (the
+    // v1.20 rule), because Free saving needs ads.
+
+    /** Tile tap opens the work screen (offline-aware). */
+    public static boolean tileOpensOffline(boolean premium,
+                                           boolean online,
+                                           boolean pro) {
+        return !premium || online || pro;
+    }
+
+    /** Save may proceed: PRO direct (also offline); Free
+     *  needs internet for the save ads, online or not at
+     *  all (told immediately, never waits offline). */
+    public static boolean saveMayProceed(boolean pro,
+                                         boolean online) {
+        return pro || online;
+    }
+
     // ---- Login / recovery throttle ----
 
     /** Failures allowed before lockout starts. */

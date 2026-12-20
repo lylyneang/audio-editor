@@ -299,4 +299,63 @@ public class TileTapTest {
         }
         assertTrue("Exit did not leave to home", home);
     }
+
+    @Test
+    public void cachedServerSessionProGrantOpensMastering() {
+        // v1.25 login-once/offline + hardening: seed ONLY a
+        // cached server session (no local password record),
+        // cached verified email and a cached Server PRO
+        // grant (domain-separated HMAC). Relaunch must enter
+        // home with no re-login, show PRO ON, and the PRO
+        // Sound Mastering work screen must open.
+        Context ctx = ApplicationProvider.getApplicationContext();
+        long until = System.currentTimeMillis()
+                + 24L * 3600 * 1000;
+        ctx.getSharedPreferences("audio_editor",
+                Context.MODE_PRIVATE).edit()
+                .remove("acct_hash")
+                .putString("acct_email", "test@example.com")
+                .putBoolean("acct_logged_in", true)
+                .putString("server_email", "test@example.com")
+                .putString("server_linked", "test@example.com")
+                .putBoolean("server_logged_in", true)
+                .putBoolean("email_verified", true)
+                .putString("email_verified_email",
+                        "test@example.com")
+                .putString("server_pro_email",
+                        "test@example.com")
+                .putLong("server_pro_until_ms", until)
+                .putString("server_pro_hmac",
+                        Security.serverProTag(until,
+                                "test@example.com"))
+                .commit();
+        android.content.Intent i = new android.content.Intent(
+                ctx, MainActivity.class);
+        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        ctx.startActivity(i);
+        UiObject2 tile = device.wait(
+                Until.findObject(By.desc("Trim")), 20000);
+        assertNotNull("Cached session did not enter home", tile);
+        assertNotNull("Cached Server PRO not active (PRO ON)",
+                device.wait(Until.findObject(
+                        By.text("PRO ON")), 10000));
+        UiObject2 sm = null;
+        for (int n = 0; n < 8 && sm == null; n++) {
+            sm = device.findObject(By.desc("Sound Mastering"));
+            if (sm == null) {
+                device.swipe(device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() * 3 / 4,
+                        device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() / 4, 20);
+                device.waitForIdle(800);
+            }
+        }
+        assertNotNull("Sound Mastering tile not found", sm);
+        sm.click();
+        boolean opened = device.wait(
+                Until.gone(By.desc("Sound Mastering")), 10000);
+        assertTrue("Sound Mastering did not open for cached PRO",
+                opened);
+    }
 }

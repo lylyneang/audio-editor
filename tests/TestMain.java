@@ -504,7 +504,7 @@ public class TestMain {
 
         // v1.7 account gate / migration logic
         check("gate no account -> create", Account.gateState(false, false) == Account.GATE_CREATE);
-        check("gate no account logged flag -> create", Account.gateState(false, true) == Account.GATE_CREATE);
+        check("gate cached session no local record -> enter (v1.25 offline)", Account.gateState(false, true) == Account.GATE_ENTER);
         check("gate account logged out -> login", Account.gateState(true, false) == Account.GATE_LOGIN);
         check("gate account logged in -> enter", Account.gateState(true, true) == Account.GATE_ENTER);
 
@@ -559,7 +559,18 @@ public class TestMain {
         check("sec pro edited expiry rejected", !Security.proValid(1999999999000L, "lyly@example.com", ptag));
         check("sec pro no tag rejected", !Security.proValid(1893456000000L, "lyly@example.com", ""));
         check("sec pro other email rejected", !Security.proValid(1893456000000L, "hacker@example.com", ptag));
-        check("sec pro test tag", Security.proTestValid("lyly@example.com", Security.proTestTag("lyly@example.com")) && !Security.proTestValid("lyly@example.com", "deadbeef"));
+        // v1.25: no client PRO test toggle; server grant tag
+        // is domain-separated from the Watch-Ads tag.
+        check("sec server pro tag domain-separated",
+                Security.serverProValid(9999999999999L, "lyly@example.com",
+                        Security.serverProTag(9999999999999L, "lyly@example.com"))
+                && !Security.serverProValid(9999999999999L, "lyly@example.com",
+                        Security.proTag(9999999999999L, "lyly@example.com"))
+                && !Security.proValid(9999999999999L, "lyly@example.com",
+                        Security.serverProTag(9999999999999L, "lyly@example.com"))
+                && !Security.serverProValid(9999999999999L, "other@example.com",
+                        Security.serverProTag(9999999999999L, "lyly@example.com"))
+                && !Security.serverProValid(9999999999999L, "lyly@example.com", "deadbeef"));
         String atag = Security.accountTag("Lyly", "lyly@example.com", "salt123", "hashabc");
         check("sec account valid", Security.accountValid("Lyly", "lyly@example.com", "salt123", "hashabc", atag));
         check("sec account tampered hash rejected", !Security.accountValid("Lyly", "lyly@example.com", "salt123", "hacked", atag));
@@ -1780,6 +1791,64 @@ public class TestMain {
                     ProLogic.entryOpensImmediately(false, false)
                     && ProLogic.saveAdsRequired("mastering") == 3
                     && ProLogic.saveAdsRequired("trim") == 1);
+        }
+
+        // ---- v1.25 login once, use offline (cached session) ----
+        {
+            long nowO = 1798000000000L;
+            long grant = nowO + 86400000L;
+            // Cached verified login opens the app offline:
+            // gate enters from the cached session alone, with
+            // or without a local password record, and never
+            // forces re-login while the session flag stands.
+            check("V125 cached session enters offline",
+                    Account.gateState(true, true) == Account.GATE_ENTER
+                    && Account.gateState(false, true) == Account.GATE_ENTER
+                    && Account.gateState(true, false) == Account.GATE_LOGIN
+                    && Account.gateState(false, false) == Account.GATE_CREATE);
+            // Normal work screens open offline for everyone
+            // logged in; PRO screens open offline only with
+            // a cached PRO grant; online everything opens.
+            check("V125 normal tile opens offline",
+                    ProLogic.tileOpensOffline(false, false, false)
+                    && ProLogic.tileOpensOffline(false, false, true));
+            check("V125 PRO tile opens offline with cached PRO",
+                    ProLogic.tileOpensOffline(true, false, true)
+                    && !ProLogic.tileOpensOffline(true, false, false));
+            check("V125 all tiles open online",
+                    ProLogic.tileOpensOffline(true, true, false)
+                    && ProLogic.tileOpensOffline(false, true, false));
+            // Cached Server PRO grant: verified + unexpired
+            // applies with no network check involved; the
+            // refresh failure path keeps the cache (untilMs<0
+            // is never applied as a grant or a clear).
+            check("V125 cached server grant applies offline",
+                    ProLogic.serverGrantApplies(true, grant, nowO)
+                    && ProLogic.serverGrantApplies(true,
+                            ProLogic.SERVER_PRO_PERMANENT, nowO)
+                    && !ProLogic.serverGrantApplies(false, grant, nowO)
+                    && !ProLogic.serverGrantApplies(true, nowO - 1, nowO));
+            // Save: PRO direct offline; Free needs internet
+            // for ads and is told immediately offline.
+            check("V125 PRO saves offline, Free needs internet",
+                    ProLogic.saveMayProceed(true, false)
+                    && ProLogic.saveMayProceed(true, true)
+                    && ProLogic.saveMayProceed(false, true)
+                    && !ProLogic.saveMayProceed(false, false));
+            // Hardening: Play purchase verification.
+            check("V125 purchase grants only purchased+signed",
+                    ProLogic.purchaseGrantsPro(true, 1, true, true)
+                    && !ProLogic.purchaseGrantsPro(true, 1, false, true)
+                    && !ProLogic.purchaseGrantsPro(true, 1, true, false)
+                    && !ProLogic.purchaseGrantsPro(false, 1, true, true)
+                    && !ProLogic.purchaseGrantsPro(true, 2, true, true)
+                    && !ProLogic.purchaseGrantsPro(true, 0, true, true)
+                    && ProLogic.purchasePending(true, 2)
+                    && !ProLogic.purchasePending(true, 1)
+                    && !ProLogic.purchasePending(false, 2));
+            check("V125 PRO state from cached grant inputs",
+                    ProLogic.isPro(true, false, grant, nowO)
+                    && !ProLogic.isPro(false, false, grant, nowO));
         }
 
         System.out.println("RESULT pass=" + pass + " fail=" + fail);

@@ -340,7 +340,7 @@ public class MainActivity extends Activity {
             return false;
         }
         long until = pf.getLong("server_pro_until_ms", 0L);
-        return Security.proValid(until, em,
+        return Security.serverProValid(until, em,
                 pf.getString("server_pro_hmac", ""))
                 && ProLogic.serverGrantApplies(
                         knownEmailVerified(),
@@ -551,7 +551,7 @@ public class MainActivity extends Activity {
                                     .putLong("server_pro_until_ms",
                                             untilMs)
                                     .putString("server_pro_hmac",
-                                            Security.proTag(
+                                            Security.serverProTag(
                                                     untilMs, em));
                         } else {
                             ed.remove("server_pro_email")
@@ -819,6 +819,37 @@ public class MainActivity extends Activity {
             }
         }
         ed.apply();
+        // Cache the verified state bound to this email too,
+        // so a cached Server PRO grant still applies
+        // offline (knownEmailVerified reads this cache when
+        // no live Firebase user is present).
+        cacheEmailVerified(ServerAuth.emailVerifiedState()
+                == ProLogic.VERIFY_VERIFIED);
+    }
+
+    /**
+     * v1.25 hardening migration: re-stamp a cached Server
+     * PRO grant from the old shared pro_until HMAC domain
+     * into the domain-separated server_pro_until tag, once,
+     * only for the verified account email it is bound to.
+     * After this, a Watch-Ads tag transplanted into the
+     * server slot (or the reverse) never validates.
+     */
+    private void migrateServerProTag() {
+        SharedPreferences pf = prefs();
+        String em = pf.getString("server_pro_email", "");
+        long until = pf.getLong("server_pro_until_ms", 0L);
+        String tagHex = pf.getString("server_pro_hmac", "");
+        if (em.isEmpty() || until <= System.currentTimeMillis()
+                || !em.equalsIgnoreCase(accountEmail())
+                || !knownEmailVerified()
+                || Security.serverProValid(until, em, tagHex)) {
+            return;
+        }
+        if (Security.proValid(until, em, tagHex)) {
+            pf.edit().putString("server_pro_hmac",
+                    Security.serverProTag(until, em)).apply();
+        }
     }
 
     /** After server register/login: mirror into the local
@@ -1055,7 +1086,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.23");
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.25");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -1064,7 +1095,7 @@ public class MainActivity extends Activity {
         // state + last error), UI stays clean otherwise.
         subtitle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                toast("v1.23 internet=" + hasInternet()
+                toast("v1.25 internet=" + hasInternet()
                         + " pro=" + isPro() + " "
                         + (ads == null ? "ads=none"
                                 : ads.diagnostics()));
@@ -1139,6 +1170,7 @@ public class MainActivity extends Activity {
         setContentView(root);
         ServerAuth.init(this);
         adoptCachedServerUser();
+        migrateServerProTag();
         refreshServerPro();
         registerNoisyReceiver();
         registerPredictiveBack();
@@ -1434,6 +1466,11 @@ public class MainActivity extends Activity {
         if (gateState() == Account.GATE_ENTER) {
             ensureAdsAndBilling();
             if (billing != null) billing.refreshOwnership();
+            // Periodic online recheck (throttled 5 min):
+            // a revoked Server PRO grant is removed on the
+            // next online resume; offline failure keeps the
+            // cached grant (login-once offline rule).
+            refreshServerPro();
         }
         // Back from the mail app after tapping the verify
         // link: recheck silently (throttled), Server PRO
@@ -1638,6 +1675,7 @@ public class MainActivity extends Activity {
         if (proBadge != null) {
             proBadge.setText(isPro() ? "PRO ON" : "PRO");
         }
+        refreshPremiumTiles();
         updateBannerVisibility();
         if (shellVisible && gateState() == Account.GATE_ENTER
                 && !isPro() && ads != null && bannerContainer != null) {
@@ -1927,9 +1965,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Dim PRO tiles while offline so the lock is visible. */
+    /** Dim PRO tiles only while offline AND not PRO: a
+     *  cached PRO grant keeps PRO work screens open and
+     *  undimmed offline (v1.25 login-once rule). */
     private void refreshPremiumTiles() {
-        float a = hasInternet() ? 1f : 0.45f;
+        float a = (hasInternet() || isPro()) ? 1f : 0.45f;
         for (View t : premiumTiles) t.setAlpha(a);
     }
 
@@ -2024,8 +2064,11 @@ public class MainActivity extends Activity {
         if (premium) premiumTiles.add(frame);
         frame.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(final View v) {
-                if (premium && !hasInternet()) {
-                    // Clear message, never silent nothing.
+                if (!ProLogic.tileOpensOffline(premium,
+                        hasInternet(), isPro())) {
+                    // Free + PRO feature + offline: clear
+                    // message, never silent nothing. Cached
+                    // PRO opens the screen offline (v1.25).
                     toast(T("ត្រូវការ Internet"));
                     refreshPremiumTiles();
                     return;
@@ -4856,10 +4899,14 @@ public class MainActivity extends Activity {
                     T("ចេញពីគណនី (Log out)"), new View.OnClickListener() {
                         @Override public void onClick(View v) {
                             ServerAuth.signOut();
+                            // Keep email_verified cache (bound
+                            // to the account email): it is a
+                            // verified fact, not a session, and
+                            // lets a cached Server PRO grant
+                            // apply again after a local
+                            // offline re-login (v1.25).
                             pf.edit().putBoolean("acct_logged_in", false)
                                     .putBoolean("server_logged_in", false)
-                                    .remove("email_verified")
-                                    .remove("email_verified_email")
                                     .remove("verify_prompt_ms")
                                     .apply();
                             toast(T("បានចេញពីគណនីហើយ"));
@@ -5208,7 +5255,7 @@ public class MainActivity extends Activity {
     private void saveWithAd(final Runnable save) {
         // Lyly: no internet -> tell immediately, do not run
         // or wait for ads. Free does not save; PRO direct.
-        if (!isPro() && !hasInternet()) {
+        if (!ProLogic.saveMayProceed(isPro(), hasInternet())) {
             toast(T("ត្រូវការ Internet"));
             return;
         }
