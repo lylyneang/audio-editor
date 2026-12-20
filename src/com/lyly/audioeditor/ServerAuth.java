@@ -8,7 +8,16 @@ import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
 import com.google.firebase.auth.AuthResult;
 import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.EmailAuthProvider;
 import com.google.firebase.auth.FirebaseUser;
+import com.google.firebase.auth.GetTokenResult;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Server account: Firebase Auth (Email/Password), project
@@ -96,6 +105,150 @@ public final class ServerAuth {
                 new OnCompleteListener<Void>() {
             @Override public void onComplete(Task<Void> t) {
                 done.run(t.isSuccessful(), errorOf(t));
+            }
+        });
+    }
+
+    /** Cached server user uid (works offline), or "". */
+    public static String currentUid() {
+        try {
+            FirebaseAuth a = auth();
+            FirebaseUser u = a == null ? null : a.getCurrentUser();
+            return u == null ? "" : u.getUid();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public interface ProDone {
+        /** untilMs: 0 = checked, no grant; -1 = check failed
+         *  (offline/rules) keep cache; else grant expiry. */
+        void run(long untilMs);
+    }
+
+    /**
+     * Free PRO granted by the owner on the Server: read
+     * Firestore proGrants/{email} and users/{uid} via REST
+     * with the signed-in user's ID token. Rules allow a
+     * user to read only their own grant; only the owner
+     * (Firebase Console) can write. Never blocks the app.
+     */
+    public static void checkServerPro(final ProDone done) {
+        FirebaseAuth a = auth();
+        final FirebaseUser u = a == null ? null : a.getCurrentUser();
+        if (u == null || u.getEmail() == null) {
+            done.run(-1);
+            return;
+        }
+        u.getIdToken(false).addOnCompleteListener(
+                new OnCompleteListener<GetTokenResult>() {
+            @Override public void onComplete(
+                    Task<GetTokenResult> t) {
+                if (!t.isSuccessful() || t.getResult() == null
+                        || t.getResult().getToken() == null) {
+                    done.run(-1);
+                    return;
+                }
+                final String token = t.getResult().getToken();
+                final String email = u.getEmail()
+                        .trim().toLowerCase(java.util.Locale.US);
+                final String uid = u.getUid();
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        long now = System.currentTimeMillis();
+                        long best = 0;
+                        boolean anyOk = false;
+                        String[] docs = {
+                            "proGrants/" + enc(email),
+                            "users/" + enc(uid)};
+                        for (String doc : docs) {
+                            String json = firestoreGet(doc, token);
+                            if (json == null) continue;
+                            anyOk = true;
+                            best = ProLogic.bestGrant(best,
+                                    ProLogic.parseServerGrant(
+                                            json, now));
+                        }
+                        done.run(anyOk ? best : -1);
+                    }
+                }).start();
+            }
+        });
+    }
+
+    private static String enc(String seg) {
+        try {
+            return URLEncoder.encode(seg, "UTF-8")
+                    .replace("+", "%20");
+        } catch (Exception e) {
+            return seg;
+        }
+    }
+
+    /** Firestore REST GET; "{}" on 404, null on failure. */
+    private static String firestoreGet(String doc, String token) {
+        HttpURLConnection c = null;
+        try {
+            URL url = new URL("https://firestore.googleapis.com"
+                    + "/v1/projects/audio-editor-bdd88/databases"
+                    + "/(default)/documents/" + doc);
+            c = (HttpURLConnection) url.openConnection();
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(10000);
+            c.setRequestProperty("Authorization",
+                    "Bearer " + token);
+            int code = c.getResponseCode();
+            if (code == 404) return "{}";
+            if (code != 200) return null;
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(),
+                            StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+            r.close();
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /**
+     * Delete the Firebase server account (Play requirement:
+     * in-app delete must delete the server account too).
+     * Re-authenticates with the password first because
+     * Firebase requires a recent login for deletion.
+     * No server user: succeeds (nothing to delete).
+     */
+    public static void deleteAccount(String password,
+                                     final Done done) {
+        FirebaseAuth a = auth();
+        final FirebaseUser u = a == null ? null : a.getCurrentUser();
+        if (u == null) { done.run(true, ""); return; }
+        final Runnable del = new Runnable() {
+            @Override public void run() {
+                u.delete().addOnCompleteListener(
+                        new OnCompleteListener<Void>() {
+                    @Override public void onComplete(Task<Void> t) {
+                        done.run(t.isSuccessful(), errorOf(t));
+                    }
+                });
+            }
+        };
+        if (password == null || password.isEmpty()
+                || u.getEmail() == null) {
+            del.run();
+            return;
+        }
+        u.reauthenticate(EmailAuthProvider.getCredential(
+                u.getEmail(), password))
+                .addOnCompleteListener(
+                        new OnCompleteListener<Void>() {
+            @Override public void onComplete(Task<Void> t) {
+                if (t.isSuccessful()) del.run();
+                else done.run(false, errorOf(t));
             }
         });
     }

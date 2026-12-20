@@ -200,6 +200,85 @@ public final class ProLogic {
                 && nowMs - waitSinceMs >= SAVE_AD_MAX_WAIT_MS;
     }
 
+    // ---- v1.23: free PRO granted by owner on Server ----
+    // Owner creates Firestore doc proGrants/{email} (or
+    // users/{uid}) with pro=true and optional proUntil.
+    // No proUntil = permanent. App only reads its own doc.
+
+    /** Permanent server grant sentinel expiry. */
+    public static final long SERVER_PRO_PERMANENT =
+            Long.MAX_VALUE / 2;
+
+    /** Server grant expiry active at nowMs. */
+    public static boolean serverGrantActive(long untilMs,
+                                            long nowMs) {
+        return untilMs > nowMs;
+    }
+
+    /**
+     * Parse a Firestore REST document JSON into a grant
+     * expiry: 0 = no grant / expired / pro not true,
+     * SERVER_PRO_PERMANENT = pro=true with no proUntil,
+     * otherwise proUntil epoch ms. Accepts proUntil as
+     * timestampValue (RFC3339), integerValue (epoch ms),
+     * and proUntilMs integerValue. Pure, JVM-testable.
+     */
+    public static long parseServerGrant(String json, long nowMs) {
+        if (json == null) return 0;
+        java.util.regex.Matcher pm = java.util.regex.Pattern
+                .compile("\"pro\"\\s*:\\s*\\{\\s*"
+                        + "\"booleanValue\"\\s*:\\s*(true|false)")
+                .matcher(json);
+        if (!pm.find() || !"true".equals(pm.group(1))) return 0;
+        long until = 0;
+        java.util.regex.Matcher tm = java.util.regex.Pattern
+                .compile("\"proUntil\"\\s*:\\s*\\{\\s*"
+                        + "\"timestampValue\"\\s*:\\s*"
+                        + "\"([^\"]+)\"")
+                .matcher(json);
+        if (tm.find()) until = parseRfc3339Ms(tm.group(1));
+        if (until <= 0) {
+            java.util.regex.Matcher im = java.util.regex.Pattern
+                    .compile("\"proUntil(?:Ms)?\"\\s*:\\s*"
+                            + "\\{\\s*\"integerValue\"\\s*"
+                            + ":\\s*\"?(\\d+)\"?")
+                    .matcher(json);
+            if (im.find()) {
+                try { until = Long.parseLong(im.group(1)); }
+                catch (NumberFormatException ignored) { }
+            }
+        }
+        if (until <= 0) return SERVER_PRO_PERMANENT;
+        return until > nowMs ? until : 0;
+    }
+
+    /** RFC3339 timestamp to epoch ms (0 when unparseable). */
+    public static long parseRfc3339Ms(String ts) {
+        if (ts == null) return 0;
+        String t = ts.trim();
+        String[] pats = {
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ssXXX"};
+        for (String pat : pats) {
+            try {
+                java.text.SimpleDateFormat f =
+                        new java.text.SimpleDateFormat(pat,
+                                java.util.Locale.US);
+                f.setTimeZone(java.util.TimeZone
+                        .getTimeZone("UTC"));
+                return f.parse(t).getTime();
+            } catch (Exception ignored) { }
+        }
+        return 0;
+    }
+
+    /** Best (latest) of two grant expiries. */
+    public static long bestGrant(long a, long b) {
+        return Math.max(a, b);
+    }
+
     // ---- Login / recovery throttle ----
 
     /** Failures allowed before lockout starts. */

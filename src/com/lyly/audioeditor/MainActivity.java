@@ -324,7 +324,67 @@ public class MainActivity extends Activity {
         boolean sub = Security.proSubValid(accountEmail(),
                 pf.getString("pro_sub_tag", ""));
         return ProLogic.isPro(isLoggedIn(), sub, validProUntil(),
-                System.currentTimeMillis());
+                System.currentTimeMillis())
+                || (isLoggedIn() && serverProActive());
+    }
+
+    /** Free PRO granted by owner on Server (cached offline,
+     *  HMAC-locked, bound to the granted email). */
+    private boolean serverProActive() {
+        SharedPreferences pf = prefs();
+        String em = pf.getString("server_pro_email", "");
+        if (em.isEmpty()
+                || !em.equalsIgnoreCase(accountEmail())) {
+            return false;
+        }
+        long until = pf.getLong("server_pro_until_ms", 0L);
+        return Security.proValid(until, em,
+                pf.getString("server_pro_hmac", ""))
+                && ProLogic.serverGrantActive(until,
+                        System.currentTimeMillis());
+    }
+
+    private long serverProCheckedMs;
+
+    /** Check Server for a free PRO grant (login/start).
+     *  Throttled; failure keeps the offline cache. */
+    private void refreshServerPro() {
+        if (!hasInternet()
+                || ServerAuth.currentEmail().isEmpty()) return;
+        long now = System.currentTimeMillis();
+        if (now - serverProCheckedMs < 5L * 60 * 1000) return;
+        serverProCheckedMs = now;
+        final String em = ServerAuth.currentEmail()
+                .trim().toLowerCase(Locale.US);
+        ServerAuth.checkServerPro(new ServerAuth.ProDone() {
+            @Override public void run(final long untilMs) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (untilMs < 0) return; // keep cache
+                        boolean was = isPro();
+                        SharedPreferences.Editor ed = prefs().edit();
+                        if (untilMs > System.currentTimeMillis()) {
+                            ed.putString("server_pro_email", em)
+                                    .putLong("server_pro_until_ms",
+                                            untilMs)
+                                    .putString("server_pro_hmac",
+                                            Security.proTag(
+                                                    untilMs, em));
+                        } else {
+                            ed.remove("server_pro_email")
+                                    .remove("server_pro_until_ms")
+                                    .remove("server_pro_hmac");
+                        }
+                        ed.apply();
+                        updateProBadge();
+                        scheduleProRefresh();
+                        if (!was && isPro()) {
+                            toast(T("PRO បើកហើយ"));
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /** Subscription PRO stored locally (before session check). */
@@ -607,6 +667,8 @@ public class MainActivity extends Activity {
                 keepName, em, salt, hash, q, qSalt, qHash)
                 .apply();
         loginSucceeded();
+        serverProCheckedMs = 0;
+        refreshServerPro();
     }
 
     private boolean serverLinked() {
@@ -794,7 +856,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.22");
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.23");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -803,7 +865,7 @@ public class MainActivity extends Activity {
         // state + last error), UI stays clean otherwise.
         subtitle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                toast("v1.22 internet=" + hasInternet()
+                toast("v1.23 internet=" + hasInternet()
                         + " pro=" + isPro() + " "
                         + (ads == null ? "ads=none"
                                 : ads.diagnostics()));
@@ -878,6 +940,7 @@ public class MainActivity extends Activity {
         setContentView(root);
         ServerAuth.init(this);
         adoptCachedServerUser();
+        refreshServerPro();
         registerNoisyReceiver();
         registerPredictiveBack();
         cleanupTempFilesAsync();
@@ -4184,6 +4247,9 @@ public class MainActivity extends Activity {
                 .remove("acct_hmac").remove("acct_q")
                 .remove("acct_q_salt").remove("acct_q_hash")
                 .remove("pro_until_ms").remove("pro_hmac")
+                .remove("server_pro_email")
+                .remove("server_pro_until_ms")
+                .remove("server_pro_hmac")
                 .remove("pro_test_tag").remove("pro_sub_tag")
                 .remove("acct_created_ms")
                 .putBoolean("acct_logged_in", false)
@@ -4570,8 +4636,24 @@ public class MainActivity extends Activity {
                                         toast(T("ពាក្យសម្ងាត់ចាស់មិនត្រឹមត្រូវទេ។"));
                                         return;
                                     }
+                                    final String delPw = delPass
+                                            .getText().toString();
                                     dialog.dismiss();
-                                    resetLocalAccount();
+                                    // Play: delete the Firebase
+                                    // server account too, not
+                                    // only the local record.
+                                    ServerAuth.deleteAccount(delPw,
+                                            new ServerAuth.Done() {
+                                        @Override public void run(
+                                                boolean ok,
+                                                String error) {
+                                            if (ok) {
+                                                resetLocalAccount();
+                                            } else {
+                                                toast(T("គណនី Server មិនបានទេ សាកម្តងទៀត"));
+                                            }
+                                        }
+                                    });
                                 }
                             });
                         }

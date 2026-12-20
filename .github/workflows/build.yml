@@ -68,10 +68,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp build/outputs/apk/release/*.apk AudioEditor-v1.22-code23-20261220.apk
-          cp build/outputs/bundle/release/*.aab AudioEditor-v1.22-code23-20261220.aab
-          ls -l AudioEditor-v1.22-code23-20261220.apk AudioEditor-v1.22-code23-20261220.aab
-          gh release create v1.22-code23 AudioEditor-v1.22-code23-20261220.apk AudioEditor-v1.22-code23-20261220.aab --title "Audio Editor v1.22 code23" --notes "TEST AdMob IDs. v1.22: after save ads finish, saving shows progress continuously until done (real percent WAV/video/TTS/copy, indeterminate MP3 native); back/exit/navigation blocked until save finishes or errors." || gh release upload v1.22-code23 AudioEditor-v1.22-code23-20261220.apk AudioEditor-v1.22-code23-20261220.aab --clobber
+          cp build/outputs/apk/release/*.apk AudioEditor-v1.23-code24-20261220.apk
+          cp build/outputs/bundle/release/*.aab AudioEditor-v1.23-code24-20261220.aab
+          ls -l AudioEditor-v1.23-code24-20261220.apk AudioEditor-v1.23-code24-20261220.aab
+          gh release create v1.23-code24 AudioEditor-v1.23-code24-20261220.apk AudioEditor-v1.23-code24-20261220.aab --title "Audio Editor v1.23 code24" --notes "TEST AdMob IDs. v1.23: owner can grant free PRO by email via Firestore proGrants/{email} pro=true (optional proUntil); app checks on login/start, cached offline. Delete account now deletes Firebase server account too." || gh release upload v1.23-code24 AudioEditor-v1.23-code24-20261220.apk AudioEditor-v1.23-code24-20261220.aab --clobber
 
   tile-tap-test:
     runs-on: ubuntu-latest

@@ -1668,6 +1668,54 @@ public class TestMain {
             tmpWav.delete();
         }
 
+        // ---- v1.23 free PRO via Server (Firestore grant) ----
+        {
+            long nowG = 1798000000000L; // 2027-01-01-ish
+            String perm = "{\"name\":\"projects/x/databases/(default)"
+                    + "/documents/proGrants/a@b.com\",\"fields\":{"
+                    + "\"pro\":{\"booleanValue\":true}}}";
+            check("V123 grant permanent",
+                    ProLogic.parseServerGrant(perm, nowG)
+                            == ProLogic.SERVER_PRO_PERMANENT
+                    && ProLogic.serverGrantActive(
+                            ProLogic.SERVER_PRO_PERMANENT, nowG));
+            String timed = "{\"fields\":{\"pro\":"
+                    + "{\"booleanValue\":true},\"proUntil\":"
+                    + "{\"timestampValue\":"
+                    + "\"2028-06-01T00:00:00Z\"}}}";
+            long untilG = ProLogic.parseServerGrant(timed, nowG);
+            check("V123 grant proUntil timestamp",
+                    untilG > nowG
+                    && ProLogic.serverGrantActive(untilG, nowG)
+                    && !ProLogic.serverGrantActive(untilG, untilG));
+            String expired = "{\"fields\":{\"pro\":"
+                    + "{\"booleanValue\":true},\"proUntil\":"
+                    + "{\"timestampValue\":"
+                    + "\"2020-01-01T00:00:00Z\"}}}";
+            check("V123 grant expired = none",
+                    ProLogic.parseServerGrant(expired, nowG) == 0);
+            String intUntil = "{\"fields\":{\"pro\":"
+                    + "{\"booleanValue\":true},\"proUntil\":"
+                    + "{\"integerValue\":\""
+                    + (nowG + 86400000L) + "\"}}}";
+            check("V123 grant proUntil integer ms",
+                    ProLogic.parseServerGrant(intUntil, nowG)
+                            == nowG + 86400000L);
+            check("V123 grant pro=false = none",
+                    ProLogic.parseServerGrant(
+                            "{\"fields\":{\"pro\":"
+                            + "{\"booleanValue\":false}}}",
+                            nowG) == 0);
+            check("V123 grant missing doc = none",
+                    ProLogic.parseServerGrant("{}", nowG) == 0
+                    && ProLogic.parseServerGrant(null, nowG) == 0);
+            check("V123 best grant wins",
+                    ProLogic.bestGrant(5, 9) == 9
+                    && ProLogic.bestGrant(
+                            ProLogic.SERVER_PRO_PERMANENT, 9)
+                            == ProLogic.SERVER_PRO_PERMANENT);
+        }
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
