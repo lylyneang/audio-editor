@@ -367,7 +367,15 @@ public class TileTapTest {
                 "Equalizer", "Recorder"};
         for (String t : tiles) {
             UiObject2 tile = device.wait(
-                    Until.findObject(By.desc(t)), 20000);
+                    Until.findObject(By.desc(t)), 5000);
+            for (int i = 0; i < 6 && tile == null; i++) {
+                device.swipe(device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() * 3 / 4,
+                        device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() / 4, 20);
+                device.waitForIdle(800);
+                tile = device.findObject(By.desc(t));
+            }
             assertNotNull("Home tile missing: " + t, tile);
             android.graphics.Rect b = tile.getVisibleBounds();
             assertTrue("Home tile not visible: " + t,

@@ -101,11 +101,14 @@ jobs:
           profile: pixel_5
           script: |
             chmod +x gradlew
+            set +e
             ./gradlew connectedDebugAndroidTest --stacktrace
+            RC=$?
             adb shell am start -n com.lyly.audioeditor/.MainActivity || true
             sleep 5
-            adb exec-out screencap -p > home-emulator.png
-            ls -l home-emulator.png
+            adb exec-out screencap -p > home-emulator.png || true
+            ls -l home-emulator.png || true
+            exit $RC
 
       - uses: actions/upload-artifact@v4
         if: always()
