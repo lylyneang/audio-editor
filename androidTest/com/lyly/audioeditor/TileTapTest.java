@@ -78,6 +78,46 @@ public class TileTapTest {
     }
 
     @Test
+    public void settingsShowsEmailVerificationActions() {
+        // v1.24: seeded local account (no server user) must
+        // show unverified status + RESEND + CHECK AGAIN in
+        // Settings, and the app must NOT be locked: home
+        // tiles still open (covered by the tile test).
+        UiObject2 tile = device.wait(
+                Until.findObject(By.desc("Trim")), 20000);
+        assertNotNull("Home did not open", tile);
+        UiObject2 settings = device.findObject(By.desc("Settings"));
+        assertNotNull("Settings button not found", settings);
+        settings.click();
+        UiObject2 status = null;
+        for (int i = 0; i < 8 && status == null; i++) {
+            status = device.findObject(
+                    By.desc("Email not verified yet"));
+            if (status == null) {
+                device.swipe(device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() * 3 / 4,
+                        device.getDisplayWidth() / 2,
+                        device.getDisplayHeight() / 4, 20);
+                device.waitForIdle(800);
+            }
+        }
+        assertNotNull("Unverified status not shown in Settings",
+                status);
+        assertNotNull("RESEND button missing",
+                device.findObject(
+                        By.desc("Resend verification email")));
+        assertNotNull("CHECK AGAIN button missing",
+                device.findObject(By.desc("Check again")));
+        // CHECK AGAIN with no server user explains, no crash,
+        // no lock: still on Settings afterwards.
+        device.findObject(By.desc("Check again")).click();
+        device.waitForIdle(1000);
+        assertNotNull("Settings lost after Check again",
+                device.findObject(
+                        By.desc("Email not verified yet")));
+    }
+
+    @Test
     public void bannerTestAdLoads() {
         // v1.22: banner never showed. Google TEST banner must
         // actually load on the emulator (online, Free user).

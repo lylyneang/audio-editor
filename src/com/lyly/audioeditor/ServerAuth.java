@@ -72,6 +72,14 @@ public final class ServerAuth {
         }
     }
 
+    /**
+     * Register, then send the Firebase verification email
+     * (v1.24). Done ok=true means the account was created;
+     * error is "" when the verification email was sent, or
+     * "verify-send-failed" when only the email failed (the
+     * account still exists and RESEND can retry). The app
+     * stays usable while unverified; only Server PRO waits.
+     */
     public static void register(String email, String password,
                                 final Done done) {
         FirebaseAuth a = auth();
@@ -80,7 +88,77 @@ public final class ServerAuth {
                 .addOnCompleteListener(
                         new OnCompleteListener<AuthResult>() {
             @Override public void onComplete(Task<AuthResult> t) {
+                if (!t.isSuccessful()) {
+                    done.run(false, errorOf(t));
+                    return;
+                }
+                sendVerificationEmail(new Done() {
+                    @Override public void run(boolean ok,
+                                              String error) {
+                        done.run(true, ok ? ""
+                                : "verify-send-failed");
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Cached verification state (works offline):
+     * ProLogic.VERIFY_NO_SERVER_USER / VERIFY_UNVERIFIED /
+     * VERIFY_VERIFIED. May be stale after the user taps the
+     * link in their mail app: reloadVerification() refreshes.
+     */
+    public static int emailVerifiedState() {
+        try {
+            FirebaseAuth a = auth();
+            FirebaseUser u = a == null ? null : a.getCurrentUser();
+            if (u == null) return ProLogic.VERIFY_NO_SERVER_USER;
+            return u.isEmailVerified()
+                    ? ProLogic.VERIFY_VERIFIED
+                    : ProLogic.VERIFY_UNVERIFIED;
+        } catch (Throwable t) {
+            return ProLogic.VERIFY_NO_SERVER_USER;
+        }
+    }
+
+    /** Send (or resend) the verification email. */
+    public static void sendVerificationEmail(final Done done) {
+        FirebaseAuth a = auth();
+        FirebaseUser u = a == null ? null : a.getCurrentUser();
+        if (u == null) { done.run(false, "no-server-user"); return; }
+        if (u.isEmailVerified()) { done.run(true, ""); return; }
+        u.sendEmailVerification().addOnCompleteListener(
+                new OnCompleteListener<Void>() {
+            @Override public void onComplete(Task<Void> t) {
                 done.run(t.isSuccessful(), errorOf(t));
+            }
+        });
+    }
+
+    public interface VerifyDone {
+        /** ok=false: check failed (offline), state is the
+         *  cached state; ok=true: state is fresh from server. */
+        void run(boolean ok, int state, String error);
+    }
+
+    /**
+     * CHECK AGAIN: reload the user from Firebase so a link
+     * tapped in the mail app is seen without re-login.
+     */
+    public static void reloadVerification(final VerifyDone done) {
+        FirebaseAuth a = auth();
+        FirebaseUser u = a == null ? null : a.getCurrentUser();
+        if (u == null) {
+            done.run(false, ProLogic.VERIFY_NO_SERVER_USER,
+                    "no-server-user");
+            return;
+        }
+        u.reload().addOnCompleteListener(
+                new OnCompleteListener<Void>() {
+            @Override public void onComplete(Task<Void> t) {
+                done.run(t.isSuccessful(), emailVerifiedState(),
+                        errorOf(t));
             }
         });
     }
@@ -122,7 +200,10 @@ public final class ServerAuth {
 
     public interface ProDone {
         /** untilMs: 0 = checked, no grant; -1 = check failed
-         *  (offline/rules) keep cache; else grant expiry. */
+         *  (offline/rules) keep cache;
+         *  ProLogic.SERVER_PRO_UNVERIFIED = email not verified,
+         *  grant held (clear cache, prompt to verify);
+         *  else grant expiry. */
         void run(long untilMs);
     }
 
@@ -140,7 +221,27 @@ public final class ServerAuth {
             done.run(-1);
             return;
         }
-        u.getIdToken(false).addOnCompleteListener(
+        // Reload first: a verification link tapped in the
+        // mail app must count without re-login. Reload
+        // failure (offline) keeps the cached state; a cached
+        // unverified user is held, never granted.
+        u.reload().addOnCompleteListener(
+                new OnCompleteListener<Void>() {
+            @Override public void onComplete(Task<Void> rt) {
+                if (!u.isEmailVerified()) {
+                    done.run(ProLogic.SERVER_PRO_UNVERIFIED);
+                    return;
+                }
+                fetchServerPro(u, done);
+            }
+        });
+    }
+
+    private static void fetchServerPro(final FirebaseUser u,
+                                       final ProDone done) {
+        // Force-refresh so the ID token carries the fresh
+        // email_verified claim Firestore rules check.
+        u.getIdToken(true).addOnCompleteListener(
                 new OnCompleteListener<GetTokenResult>() {
             @Override public void onComplete(
                     Task<GetTokenResult> t) {

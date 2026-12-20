@@ -279,6 +279,61 @@ public final class ProLogic {
         return Math.max(a, b);
     }
 
+    // ---- v1.24: Firebase email verification ----
+    // Register sends a verification email. The app itself is
+    // NEVER locked for an unverified user (local use, paid
+    // subscription and Watch-Ads PRO all keep working); only
+    // the owner-granted Server PRO (proGrants) waits until
+    // the email is verified, so a grant cannot be claimed
+    // with somebody else's email address.
+
+    /** Verification states for the account screen. */
+    public static final int VERIFY_NO_SERVER_USER = -1;
+    public static final int VERIFY_UNVERIFIED = 0;
+    public static final int VERIFY_VERIFIED = 1;
+
+    /** Server PRO applies only to a verified email. */
+    public static boolean serverGrantApplies(boolean emailVerified,
+                                             long untilMs,
+                                             long nowMs) {
+        return emailVerified && serverGrantActive(untilMs, nowMs);
+    }
+
+    /** checkServerPro result meaning: unverified, grant held. */
+    public static final long SERVER_PRO_UNVERIFIED = -2L;
+
+    /** Unverified prompt repeats at most this often on start. */
+    public static final long VERIFY_PROMPT_GAP_MS =
+            24L * 3600 * 1000;
+
+    /**
+     * Show the (dismissible, never locking) verify prompt:
+     * only for a signed-in server user whose email is not
+     * verified. A fresh login/register always prompts (so
+     * existing users are prompted at their next login);
+     * a cached start prompts at most once a day.
+     */
+    public static boolean verifyPromptDue(boolean hasServerUser,
+                                          boolean emailVerified,
+                                          boolean freshLogin,
+                                          long lastPromptMs,
+                                          long nowMs) {
+        if (!hasServerUser || emailVerified) return false;
+        if (freshLogin) return true;
+        return lastPromptMs <= 0
+                || nowMs - lastPromptMs >= VERIFY_PROMPT_GAP_MS;
+    }
+
+    /** Resend cooldown: Firebase rate-limits verification mail. */
+    public static final long VERIFY_RESEND_GAP_MS = 60L * 1000;
+
+    /** Seconds until resend is allowed again (0 = now). */
+    public static long resendWaitSec(long lastSentMs, long nowMs) {
+        if (lastSentMs <= 0) return 0;
+        long left = lastSentMs + VERIFY_RESEND_GAP_MS - nowMs;
+        return left <= 0 ? 0 : (left + 999) / 1000;
+    }
+
     // ---- Login / recovery throttle ----
 
     /** Failures allowed before lockout starts. */

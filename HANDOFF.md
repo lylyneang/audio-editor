@@ -200,3 +200,14 @@ bank + tax setup in Play Console/AdMob. Ad rates are not guaranteed:
 2026 benchmarks per 1,000 views in Cambodia/Asia are roughly rewarded
 $1.10–$2.50, interstitial $0.80–$1.10, banner $0.08–$0.12; US viewers
 pay much more. Do not promise fixed income.
+
+## v1.24 code25 (2026-12-20) — Firebase email verification
+Register sends a Firebase verification email; Settings account card shows
+verified/unverified with RESEND (60s gap) + CHECK AGAIN (reload, no
+re-login). Existing users are prompted at next login (dismissible, app
+never locked; cached starts at most once/day). Server PRO (Firestore
+proGrants/{email} / users/{uid}) applies ONLY when the email is verified:
+client gate in ProLogic.serverGrantApplies + ServerAuth reload/forced
+token refresh, and firestore.rules now require email_verified=true
+(publish the updated rules in Firebase Console). Paid subscription and
+Watch-Ads PRO are unaffected. TEST AdMob IDs.

@@ -329,7 +329,9 @@ public class MainActivity extends Activity {
     }
 
     /** Free PRO granted by owner on Server (cached offline,
-     *  HMAC-locked, bound to the granted email). */
+     *  HMAC-locked, bound to the granted email). v1.24: only
+     *  for a verified email; unverified holds the grant
+     *  (app, subscription and Watch-Ads PRO unaffected). */
     private boolean serverProActive() {
         SharedPreferences pf = prefs();
         String em = pf.getString("server_pro_email", "");
@@ -340,8 +342,173 @@ public class MainActivity extends Activity {
         long until = pf.getLong("server_pro_until_ms", 0L);
         return Security.proValid(until, em,
                 pf.getString("server_pro_hmac", ""))
-                && ProLogic.serverGrantActive(until,
-                        System.currentTimeMillis());
+                && ProLogic.serverGrantApplies(
+                        knownEmailVerified(),
+                        until, System.currentTimeMillis());
+    }
+
+    /** Verified as far as we know: live Firebase state when
+     *  a server user is cached, else the last checked state
+     *  bound to this account email (offline display/gate). */
+    private boolean knownEmailVerified() {
+        int state = ServerAuth.emailVerifiedState();
+        if (state == ProLogic.VERIFY_VERIFIED) return true;
+        if (state == ProLogic.VERIFY_UNVERIFIED) return false;
+        SharedPreferences pf = prefs();
+        return pf.getBoolean("email_verified", false)
+                && accountEmail().equalsIgnoreCase(
+                        pf.getString("email_verified_email", ""));
+    }
+
+    private void cacheEmailVerified(boolean verified) {
+        String em = ServerAuth.currentEmail();
+        if (em.isEmpty()) em = accountEmail();
+        prefs().edit()
+                .putBoolean("email_verified", verified)
+                .putString("email_verified_email", em)
+                .apply();
+    }
+
+    private boolean verifyDialogShowing;
+    private long verifyResumeCheckedMs;
+
+    /** RESEND: send the verification email again (60s gap). */
+    private void resendVerification() {
+        if (ServerAuth.currentEmail().isEmpty()) {
+            toast(T("សូមចូលគណនី Server សិន ទើបផ្ទៀងផ្ទាត់អ៊ីមែលបាន"));
+            return;
+        }
+        if (!hasInternet()) {
+            toast(T("ត្រូវការ Internet"));
+            return;
+        }
+        long wait = ProLogic.resendWaitSec(
+                prefs().getLong("verify_sent_ms", 0L),
+                System.currentTimeMillis());
+        if (wait > 0) {
+            toast(String.format(Locale.US,
+                    T("សាកច្រើនដងពេក សូមរង់ចាំ %d វិនាទី"),
+                    wait));
+            return;
+        }
+        ServerAuth.sendVerificationEmail(new ServerAuth.Done() {
+            @Override public void run(boolean ok, String error) {
+                if (ok) {
+                    prefs().edit().putLong("verify_sent_ms",
+                            System.currentTimeMillis()).apply();
+                    toast(T("បានផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ហើយ សូមបើកអ៊ីមែល ហើយចុចតំណផ្ទៀងផ្ទាត់"));
+                } else {
+                    toast(T("ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់មិនបានទេ សាកម្តងទៀត"));
+                }
+            }
+        });
+    }
+
+    /** CHECK AGAIN: reload from Firebase (link tapped in
+     *  the mail app counts, no re-login needed). */
+    private void checkVerificationAgain(final boolean announce) {
+        if (ServerAuth.currentEmail().isEmpty()) {
+            if (announce) {
+                toast(T("សូមចូលគណនី Server សិន ទើបផ្ទៀងផ្ទាត់អ៊ីមែលបាន"));
+            }
+            return;
+        }
+        if (!hasInternet()) {
+            if (announce) toast(T("ត្រូវការ Internet"));
+            return;
+        }
+        ServerAuth.reloadVerification(
+                new ServerAuth.VerifyDone() {
+            @Override public void run(boolean ok, int state,
+                                      String error) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (state == ProLogic.VERIFY_VERIFIED) {
+                            boolean was = knownEmailVerified();
+                            cacheEmailVerified(true);
+                            serverProCheckedMs = 0;
+                            refreshServerPro();
+                            updateProBadge();
+                            if (announce || !was) {
+                                toast(T("អ៊ីមែលបានផ្ទៀងផ្ទាត់ហើយ PRO ពី Server អាចបើកបាន"));
+                            }
+                            if ("settings".equals(currentOp)) {
+                                showSettingsScreen();
+                            }
+                        } else if (state
+                                == ProLogic.VERIFY_UNVERIFIED) {
+                            cacheEmailVerified(false);
+                            updateProBadge();
+                            if (announce) {
+                                toast(T("នៅមិនទាន់ផ្ទៀងផ្ទាត់ទេ សូមបើកអ៊ីមែល ហើយចុចតំណ រួចចុច ពិនិត្យម្តងទៀត"));
+                            }
+                        } else if (announce) {
+                            toast(T("គណនី Server មិនបានទេ សាកម្តងទៀត"));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Unverified prompt: clear, dismissible, never locks
+     * the app. Fresh login/register always prompts (existing
+     * users at their next login); cached starts at most
+     * once a day. RESEND + CHECK AGAIN + Later.
+     */
+    private void promptEmailVerification(boolean freshLogin,
+                                         boolean justSent) {
+        if (isFinishing() || isDestroyed()
+                || verifyDialogShowing) return;
+        long now = System.currentTimeMillis();
+        boolean hasServerUser =
+                !ServerAuth.currentEmail().isEmpty();
+        if (!ProLogic.verifyPromptDue(hasServerUser,
+                knownEmailVerified(), freshLogin,
+                prefs().getLong("verify_prompt_ms", 0L), now)) {
+            return;
+        }
+        prefs().edit().putLong("verify_prompt_ms", now).apply();
+        verifyDialogShowing = true;
+        String body = (justSent
+                ? T("បានផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ហើយ សូមបើកអ៊ីមែល ហើយចុចតំណផ្ទៀងផ្ទាត់")
+                        + "\n\n"
+                : "")
+                + T("អ៊ីមែលរបស់អ្នកមិនទាន់ផ្ទៀងផ្ទាត់ទេ។ PRO ពី Server នឹងបើកតែបន្ទាប់ពីផ្ទៀងផ្ទាត់អ៊ីមែល។ អ្នកនៅតែប្រើកម្មវិធីបានធម្មតា។");
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(T("សូមផ្ទៀងផ្ទាត់អ៊ីមែលរបស់អ្នក"))
+                .setMessage(body)
+                .setPositiveButton(
+                        T("ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ម្តងទៀត"),
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        resendVerification();
+                    }
+                })
+                .setNeutralButton(T("ពិនិត្យម្តងទៀត"),
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        checkVerificationAgain(true);
+                    }
+                })
+                .setNegativeButton(T("ក្រោយ"), null)
+                .create();
+        dialog.setOnDismissListener(
+                new android.content.DialogInterface
+                        .OnDismissListener() {
+            @Override public void onDismiss(
+                    android.content.DialogInterface d) {
+                verifyDialogShowing = false;
+            }
+        });
+        dialog.show();
     }
 
     private long serverProCheckedMs;
@@ -360,7 +527,23 @@ public class MainActivity extends Activity {
             @Override public void run(final long untilMs) {
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
+                        if (untilMs == ProLogic
+                                .SERVER_PRO_UNVERIFIED) {
+                            // Grant held until the email is
+                            // verified: drop any cached grant
+                            // and prompt (never locks app).
+                            cacheEmailVerified(false);
+                            prefs().edit()
+                                    .remove("server_pro_email")
+                                    .remove("server_pro_until_ms")
+                                    .remove("server_pro_hmac")
+                                    .apply();
+                            updateProBadge();
+                            promptEmailVerification(false, false);
+                            return;
+                        }
                         if (untilMs < 0) return; // keep cache
+                        cacheEmailVerified(true);
                         boolean was = isPro();
                         SharedPreferences.Editor ed = prefs().edit();
                         if (untilMs > System.currentTimeMillis()) {
@@ -667,6 +850,8 @@ public class MainActivity extends Activity {
                 keepName, em, salt, hash, q, qSalt, qHash)
                 .apply();
         loginSucceeded();
+        cacheEmailVerified(ServerAuth.emailVerifiedState()
+                == ProLogic.VERIFY_VERIFIED);
         serverProCheckedMs = 0;
         refreshServerPro();
     }
@@ -714,7 +899,19 @@ public class MainActivity extends Activity {
                                     boolean ok, String error) {
                                 if (ok) {
                                     stampServerLocal(name, em, pw);
-                                    toast(T("បានបង្កើតគណនីហើយ សូមស្វាគមន៍!"));
+                                    boolean sent = error == null
+                                            || error.isEmpty();
+                                    if (sent) {
+                                        prefs().edit().putLong(
+                                                "verify_sent_ms",
+                                                System.currentTimeMillis())
+                                                .apply();
+                                    }
+                                    toast(sent
+                                            ? T("បានផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ហើយ សូមបើកអ៊ីមែល ហើយចុចតំណផ្ទៀងផ្ទាត់")
+                                            : T("ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់មិនបានទេ សាកម្តងទៀត"));
+                                    promptEmailVerification(
+                                            true, sent);
                                 } else {
                                     // Maybe already registered:
                                     // try login with same password.
@@ -727,6 +924,8 @@ public class MainActivity extends Activity {
                                                 stampServerLocal(
                                                         name, em, pw);
                                                 toast(T("បានចូលគណនីហើយ"));
+                                                promptEmailVerification(
+                                                        true, false);
                                             } else {
                                                 toast(T("គណនី Server មិនបានទេ សាកម្តងទៀត"));
                                             }
@@ -1235,6 +1434,17 @@ public class MainActivity extends Activity {
         if (gateState() == Account.GATE_ENTER) {
             ensureAdsAndBilling();
             if (billing != null) billing.refreshOwnership();
+        }
+        // Back from the mail app after tapping the verify
+        // link: recheck silently (throttled), Server PRO
+        // then turns on by itself. Never blocks the app.
+        long nowMs = System.currentTimeMillis();
+        if (gateState() == Account.GATE_ENTER
+                && !knownEmailVerified()
+                && !ServerAuth.currentEmail().isEmpty()
+                && nowMs - verifyResumeCheckedMs > 30000L) {
+            verifyResumeCheckedMs = nowMs;
+            checkVerificationAgain(false);
         }
     }
 
@@ -3988,6 +4198,7 @@ public class MainActivity extends Activity {
                                 toast(T("បានចូលគណនីហើយ"));
                                 updateProBadge();
                                 goHome();
+                                promptEmailVerification(true, false);
                             } else if (localOk) {
                                 loginSucceeded();
                                 migratePasswordHash(pw);
@@ -4067,8 +4278,19 @@ public class MainActivity extends Activity {
                             stampServerLocal(name, em, pw);
                             prefs().edit().putLong("acct_created_ms",
                                     System.currentTimeMillis()).apply();
-                            toast(T("បានបង្កើតគណនីហើយ សូមស្វាគមន៍!"));
+                            boolean sent = error == null
+                                    || error.isEmpty();
+                            if (sent) {
+                                prefs().edit().putLong(
+                                        "verify_sent_ms",
+                                        System.currentTimeMillis())
+                                        .apply();
+                            }
+                            toast(sent
+                                    ? T("បានផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ហើយ សូមបើកអ៊ីមែល ហើយចុចតំណផ្ទៀងផ្ទាត់")
+                                    : T("ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់មិនបានទេ សាកម្តងទៀត"));
                             goHome();
+                            promptEmailVerification(true, sent);
                         } else if (error != null && error
                                 .toLowerCase(java.util.Locale.US)
                                 .contains("already")) {
@@ -4250,6 +4472,10 @@ public class MainActivity extends Activity {
                 .remove("server_pro_email")
                 .remove("server_pro_until_ms")
                 .remove("server_pro_hmac")
+                .remove("email_verified")
+                .remove("email_verified_email")
+                .remove("verify_prompt_ms")
+                .remove("verify_sent_ms")
                 .remove("pro_test_tag").remove("pro_sub_tag")
                 .remove("acct_created_ms")
                 .putBoolean("acct_logged_in", false)
@@ -4416,6 +4642,44 @@ public class MainActivity extends Activity {
 
         // --- Account: email + password (local only, hashed) ---
         LinearLayout acct = card(T("ពាក្យសម្ងាត់ (Password)"));
+        // --- v1.24 email verification status + actions ---
+        if (hasAccount) {
+            boolean verified = knownEmailVerified();
+            TextView verifyStatus = label(verified
+                    ? T("អ៊ីមែលបានផ្ទៀងផ្ទាត់ហើយ")
+                    : T("អ៊ីមែលមិនទាន់ផ្ទៀងផ្ទាត់ទេ"));
+            verifyStatus.setTextColor(verified
+                    ? 0xFF2EE6A8 : 0xFFFFC94D);
+            verifyStatus.setContentDescription(verified
+                    ? T("អ៊ីមែលបានផ្ទៀងផ្ទាត់ហើយ")
+                    : T("អ៊ីមែលមិនទាន់ផ្ទៀងផ្ទាត់ទេ"));
+            acct.addView(verifyStatus);
+            if (!verified) {
+                acct.addView(mutedLabel(T("អ៊ីមែលរបស់អ្នកមិនទាន់ផ្ទៀងផ្ទាត់ទេ។ PRO ពី Server នឹងបើកតែបន្ទាប់ពីផ្ទៀងផ្ទាត់អ៊ីមែល។ អ្នកនៅតែប្រើកម្មវិធីបានធម្មតា។")));
+                Button resendBtn = actionButton(
+                        T("ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ម្តងទៀត"),
+                        T("ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ម្តងទៀត"),
+                        new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        resendVerification();
+                    }
+                });
+                resendBtn.setContentDescription(
+                        T("ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ម្តងទៀត"));
+                acct.addView(resendBtn);
+                Button checkBtn = actionButton(
+                        T("ពិនិត្យម្តងទៀត"),
+                        T("ពិនិត្យម្តងទៀត"),
+                        new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        checkVerificationAgain(true);
+                    }
+                });
+                checkBtn.setContentDescription(
+                        T("ពិនិត្យម្តងទៀត"));
+                acct.addView(checkBtn);
+            }
+        }
         if (!hasAccount) {
             acct.addView(label(T("អ៊ីមែល (Email)")));
             final EditText email = textField(T("បញ្ចូលអ៊ីមែល"));
@@ -4594,6 +4858,9 @@ public class MainActivity extends Activity {
                             ServerAuth.signOut();
                             pf.edit().putBoolean("acct_logged_in", false)
                                     .putBoolean("server_logged_in", false)
+                                    .remove("email_verified")
+                                    .remove("email_verified_email")
+                                    .remove("verify_prompt_ms")
                                     .apply();
                             toast(T("បានចេញពីគណនីហើយ"));
                             updateProBadge();

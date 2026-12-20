@@ -1716,6 +1716,72 @@ public class TestMain {
                             == ProLogic.SERVER_PRO_PERMANENT);
         }
 
+        // ---- v1.24 Firebase email verification ----
+        {
+            long nowV = 1798000000000L;
+            long grant = nowV + 86400000L;
+            check("V124 server PRO needs verified email",
+                    ProLogic.serverGrantApplies(true, grant, nowV)
+                    && !ProLogic.serverGrantApplies(false, grant, nowV)
+                    && !ProLogic.serverGrantApplies(true, nowV, nowV)
+                    && !ProLogic.serverGrantApplies(true, 0, nowV));
+            check("V124 permanent grant still needs verified",
+                    ProLogic.serverGrantApplies(true,
+                            ProLogic.SERVER_PRO_PERMANENT, nowV)
+                    && !ProLogic.serverGrantApplies(false,
+                            ProLogic.SERVER_PRO_PERMANENT, nowV));
+            check("V124 unverified sentinel distinct",
+                    ProLogic.SERVER_PRO_UNVERIFIED == -2L
+                    && ProLogic.VERIFY_NO_SERVER_USER == -1
+                    && ProLogic.VERIFY_UNVERIFIED == 0
+                    && ProLogic.VERIFY_VERIFIED == 1);
+            check("V124 prompt at next login for existing user",
+                    ProLogic.verifyPromptDue(true, false, true,
+                            nowV, nowV));
+            check("V124 no prompt when verified or no server user",
+                    !ProLogic.verifyPromptDue(true, true, true, 0, nowV)
+                    && !ProLogic.verifyPromptDue(false, false, true,
+                            0, nowV));
+            check("V124 cached start prompt once a day",
+                    ProLogic.verifyPromptDue(true, false, false, 0, nowV)
+                    && !ProLogic.verifyPromptDue(true, false, false,
+                            nowV - 3600000L, nowV)
+                    && ProLogic.verifyPromptDue(true, false, false,
+                            nowV - ProLogic.VERIFY_PROMPT_GAP_MS, nowV));
+            check("V124 resend cooldown 60s",
+                    ProLogic.resendWaitSec(0, nowV) == 0
+                    && ProLogic.resendWaitSec(nowV, nowV) == 60
+                    && ProLogic.resendWaitSec(nowV - 30000L, nowV) == 30
+                    && ProLogic.resendWaitSec(nowV - 60000L, nowV) == 0);
+            boolean okV = true;
+            for (String k : new String[]{
+                    "អ៊ីមែលបានផ្ទៀងផ្ទាត់ហើយ",
+                    "អ៊ីមែលមិនទាន់ផ្ទៀងផ្ទាត់ទេ",
+                    "ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ម្តងទៀត",
+                    "ពិនិត្យម្តងទៀត",
+                    "សូមផ្ទៀងផ្ទាត់អ៊ីមែលរបស់អ្នក",
+                    "បានផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់ហើយ សូមបើកអ៊ីមែល ហើយចុចតំណផ្ទៀងផ្ទាត់",
+                    "ផ្ញើអ៊ីមែលផ្ទៀងផ្ទាត់មិនបានទេ សាកម្តងទៀត",
+                    "អ៊ីមែលរបស់អ្នកមិនទាន់ផ្ទៀងផ្ទាត់ទេ។ PRO ពី Server នឹងបើកតែបន្ទាប់ពីផ្ទៀងផ្ទាត់អ៊ីមែល។ អ្នកនៅតែប្រើកម្មវិធីបានធម្មតា។",
+                    "នៅមិនទាន់ផ្ទៀងផ្ទាត់ទេ សូមបើកអ៊ីមែល ហើយចុចតំណ រួចចុច ពិនិត្យម្តងទៀត",
+                    "អ៊ីមែលបានផ្ទៀងផ្ទាត់ហើយ PRO ពី Server អាចបើកបាន",
+                    "សូមចូលគណនី Server សិន ទើបផ្ទៀងផ្ទាត់អ៊ីមែលបាន"}) {
+                String[] tr = Strings.translationsOf(k);
+                if (tr == null || tr.length != 8) { okV = false; break; }
+                for (int lang = 0; lang < 10; lang++) {
+                    String v = Strings.tIn(lang, k);
+                    if (v == null || v.isEmpty()) okV = false;
+                    if (lang != 0 && v.equals(k)) okV = false;
+                }
+            }
+            check("V124 verification strings x10 languages", okV);
+            // Existing rules unchanged: work first, save ads.
+            check("V124 work screen still opens first",
+                    ProLogic.entryOpensImmediately(false, false)
+                    && ProLogic.saveAdsRequired("mastering") == 3
+                    && ProLogic.saveAdsRequired("trim") == 1);
+        }
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
