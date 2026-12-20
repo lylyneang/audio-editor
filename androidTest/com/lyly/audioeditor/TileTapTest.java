@@ -358,4 +358,26 @@ public class TileTapTest {
         assertTrue("Sound Mastering did not open for cached PRO",
                 opened);
     }
+
+    @Test
+    public void homeTilesVisibleNotEmpty() {
+        // v1.26 regression: v1.25 home showed empty on Vivo
+        // (title + CREATE/OUTPUTS only, no tiles).
+        String[] tiles = {"Trim", "Merge", "Mix", "Insert",
+                "Equalizer", "Recorder"};
+        for (String t : tiles) {
+            UiObject2 tile = device.wait(
+                    Until.findObject(By.desc(t)), 20000);
+            assertNotNull("Home tile missing: " + t, tile);
+            android.graphics.Rect b = tile.getVisibleBounds();
+            assertTrue("Home tile not visible: " + t,
+                    b.width() > 0 && b.height() > 0);
+        }
+        // Screenshot proof for the parent report.
+        try {
+            java.io.File f = new java.io.File(
+                    "/sdcard/home-emulator.png");
+            device.takeScreenshot(f);
+        } catch (Exception ignored) { }
+    }
 }

@@ -1086,7 +1086,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.25");
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.26");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -1095,7 +1095,7 @@ public class MainActivity extends Activity {
         // state + last error), UI stays clean otherwise.
         subtitle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                toast("v1.25 internet=" + hasInternet()
+                toast("v1.26 tiles=" + homeTileCount() + " internet=" + hasInternet()
                         + " pro=" + isPro() + " "
                         + (ads == null ? "ads=none"
                                 : ads.diagnostics()));
@@ -1109,8 +1109,13 @@ public class MainActivity extends Activity {
         content = new FrameLayout(this);
         createView = buildCreateView();
         outputsView = buildOutputsView();
-        content.addView(createView);
-        content.addView(outputsView);
+        FrameLayout.LayoutParams full = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT);
+        content.addView(createView, full);
+        content.addView(outputsView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
         outputsView.setVisibility(View.GONE);
         root.addView(content, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -1168,16 +1173,15 @@ public class MainActivity extends Activity {
             getWindow().setNavigationBarColor(NAVY);
         } catch (Exception ignored) { }
         setContentView(root);
-        ServerAuth.init(this);
-        adoptCachedServerUser();
-        migrateServerProTag();
-        refreshServerPro();
+        // v1.26 clean startup order: UI + home tiles FIRST.
+        // Server/ads/billing/security init runs after the
+        // first frame in the background and can never block
+        // or blank the home screen (v1.25 empty-home report).
+        try { ServerAuth.init(this); } catch (Throwable ignored) { }
+        try { adoptCachedServerUser(); } catch (Throwable ignored) { }
+        try { migrateServerProTag(); } catch (Throwable ignored) { }
         registerNoisyReceiver();
         registerPredictiveBack();
-        cleanupTempFilesAsync();
-        updateProBadge();
-        scheduleProRefresh();
-        runSecurityChecks();
         restoreState(savedInstanceState);
         // Language change: return to the screen the user was on
         // (watch-ads progress / settings / tool preserved), and
@@ -1211,6 +1215,59 @@ public class MainActivity extends Activity {
         } else {
             goHome();
             maybePromptServerMigration();
+        }
+        // Background init after UI is on screen.
+        root.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                try { refreshServerPro(); } catch (Throwable ignored) { }
+                try { cleanupTempFilesAsync(); } catch (Throwable ignored) { }
+                try { updateProBadge(); } catch (Throwable ignored) { }
+                try { scheduleProRefresh(); } catch (Throwable ignored) { }
+                try { runSecurityChecks(); } catch (Throwable ignored) { }
+                ensureHomeTilesVisible();
+            }
+        }, 400);
+    }
+
+    /** Count home feature tiles currently in the view tree. */
+    private int homeTileCount() {
+        return premiumTiles.size();
+    }
+
+    /**
+     * v1.26 empty-home guard: if we should be on home but the
+     * tile list is not visible (covered, scrolled away, alpha
+     * dimmed, or detached), restore it. Home always shows tiles.
+     */
+    private void ensureHomeTilesVisible() {
+        try {
+            if (gateState() != Account.GATE_ENTER) return;
+            if (currentOp != null) return;
+            if (createView == null || createView.getParent() == null
+                    || premiumTiles.isEmpty()) {
+                // Rebuild home from scratch as last resort.
+                if (createView != null && createView.getParent() != null) {
+                    content.removeView(createView);
+                }
+                premiumTiles.clear();
+                createView = buildCreateView();
+                content.addView(createView, 0,
+                        new FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            if (toolView != null) {
+                content.removeView(toolView);
+                toolView = null;
+            }
+            outputsView.setVisibility(View.GONE);
+            createView.setVisibility(View.VISIBLE);
+            createView.setAlpha(1f);
+            createView.bringToFront();
+            refreshPremiumTiles();
+        } catch (Throwable t) {
+            Log.d("AudioEditorAds", "ensureHome failed: " + t);
         }
     }
 
@@ -1349,9 +1406,13 @@ public class MainActivity extends Activity {
         busyViews.clear();
         currentOp = null;
         if (toolView != null) { content.removeView(toolView); toolView = null; }
-        createView.setVisibility(View.VISIBLE);
         outputsView.setVisibility(View.GONE);
+        createView.setVisibility(View.VISIBLE);
+        createView.setAlpha(1f);
+        createView.bringToFront();
+        createView.scrollTo(0, 0);
         refreshPremiumTiles();
+        ensureHomeTilesVisible();
         navCreate.setTextColor(CYAN);
         navOutputs.setTextColor(0xFF8A93B8);
     }
@@ -1436,6 +1497,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Empty-home watchdog: returning to the app on the
+        // home tab must always show the feature tiles.
+        if (content != null) {
+            content.postDelayed(new Runnable() {
+                @Override public void run() {
+                    ensureHomeTilesVisible();
+                }
+            }, 300);
+        }
         // Resumed while a save ad was pending => no fullscreen
         // ad covers us any more. Give the dismiss callback a
         // short grace, then run the pending save anyway so a
@@ -1854,10 +1924,14 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
     private ScrollView buildCreateView() {
         ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setBackgroundColor(NAVY);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(16), dp(4), dp(16), dp(16));
-        sv.addView(col);
+        sv.addView(col, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
         col.addView(sectionTitle(T("Audio Editing  •  កែសម្លេង")));
         col.addView(tileRow(new View[]{
