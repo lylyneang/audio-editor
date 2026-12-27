@@ -267,6 +267,18 @@ public class MainActivity extends Activity {
     private Runnable deferredAdsStart;
     private int adsStartRetries;
     private long launchMs;
+    // v1.28 (Lyly, Vivo: tap a work tile before the banner
+    // pops and nothing opens): NO background burst may run
+    // while the first tap is landing. Ads/billing/server/
+    // security all wait until the user is already working
+    // (3s after first work screen) or idle on home (8s),
+    // and each starts in its own staggered step.
+    private long firstWorkOpenedMs;
+    private long firstHomeMs;
+    private Runnable deferredBackgroundInit;
+    private boolean backgroundInitDone;
+    private Runnable deferredBillingStart;
+    private int toolBuildGen;
     // v1.20 (Lyly): no internet = PRO features closed,
     // only non-PRO features open (everyone, incl. paid PRO).
     private final List<View> premiumTiles = new ArrayList<View>();
@@ -296,7 +308,12 @@ public class MainActivity extends Activity {
     private final Handler proHandler = new Handler(Looper.getMainLooper());
     private final Runnable proRefresh = new Runnable() {
         @Override public void run() {
-            updateProBadge(); // 24h expiry refreshes badge/banner
+            updateProBadge(); // 24h expiry refreshes badge
+            if (!isPro() && bannerView != null
+                    && bannerView.getVisibility()
+                            != View.VISIBLE) {
+                scheduleAdsAndBilling(); // banner returns
+            }
             scheduleProRefresh();
         }
     };
@@ -1127,7 +1144,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.27");
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.28");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -1136,7 +1153,7 @@ public class MainActivity extends Activity {
         // state + last error), UI stays clean otherwise.
         subtitle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                toast("v1.27 tiles=" + homeTileCount() + " internet=" + hasInternet()
+                toast("v1.28 tiles=" + homeTileCount() + " internet=" + hasInternet()
                         + " pro=" + isPro() + " "
                         + (ads == null ? "ads=none"
                                 : ads.diagnostics()));
@@ -1257,18 +1274,22 @@ public class MainActivity extends Activity {
             goHome();
             maybePromptServerMigration();
         }
-        // Background init after UI is on screen.
+        // v1.28: first frame + first tap own the main
+        // thread. Only the cheap badge/home guard runs at
+        // 400ms; server/security/cleanup/ads/billing are
+        // deferred (scheduleBackgroundInit /
+        // scheduleAdsAndBilling) until the user is working
+        // or idle, so a tile tap before the banner pops
+        // can never be swallowed by a background burst.
         root.postDelayed(new Runnable() {
             @Override public void run() {
                 if (isFinishing() || isDestroyed()) return;
-                try { refreshServerPro(); } catch (Throwable ignored) { }
-                try { cleanupTempFilesAsync(); } catch (Throwable ignored) { }
                 try { updateProBadge(); } catch (Throwable ignored) { }
-                try { scheduleProRefresh(); } catch (Throwable ignored) { }
-                try { runSecurityChecks(); } catch (Throwable ignored) { }
                 ensureHomeTilesVisible();
             }
         }, 400);
+        scheduleBackgroundInit();
+        scheduleAdsAndBilling();
     }
 
     /** Count home feature tiles currently in the view tree. */
@@ -1442,10 +1463,15 @@ public class MainActivity extends Activity {
 
     private void goHome() {
         if (blockIfSaving()) return;
+        if (firstHomeMs == 0) {
+            firstHomeMs = System.currentTimeMillis();
+        }
+        toolBuildGen++; // cancel a not-yet-built tool body
         leaveMicTools(null);
         cancelPendingInterstitial();
         setShellVisible(true);
         scheduleAdsAndBilling();
+        scheduleBackgroundInit();
         langFromAuth = false;
         captureToolState();
         pausePlayer();
@@ -1577,27 +1603,13 @@ public class MainActivity extends Activity {
         if (live != null) startLivePolling();
         updateProBadge();
         scheduleProRefresh();
-        // Re-check subscription ownership (cancel/refund ends
-        // PRO); background query stays silent.
+        // v1.28: resume must not burst server/ads work onto
+        // the main thread either; everything rechecks in
+        // the deferred background steps (throttled inside).
         if (gateState() == Account.GATE_ENTER) {
             scheduleAdsAndBilling();
+            scheduleBackgroundInit();
             if (billing != null) billing.refreshOwnership();
-            // Periodic online recheck (throttled 5 min):
-            // a revoked Server PRO grant is removed on the
-            // next online resume; offline failure keeps the
-            // cached grant (login-once offline rule).
-            refreshServerPro();
-        }
-        // Back from the mail app after tapping the verify
-        // link: recheck silently (throttled), Server PRO
-        // then turns on by itself. Never blocks the app.
-        long nowMs = System.currentTimeMillis();
-        if (gateState() == Account.GATE_ENTER
-                && !knownEmailVerified()
-                && !ServerAuth.currentEmail().isEmpty()
-                && nowMs - verifyResumeCheckedMs > 30000L) {
-            verifyResumeCheckedMs = nowMs;
-            checkVerificationAgain(false);
         }
     }
 
@@ -1606,6 +1618,9 @@ public class MainActivity extends Activity {
         proHandler.removeCallbacks(proRefresh);
         adsStartHandler.removeCallbacksAndMessages(null);
         deferredAdsStart = null;
+        deferredBackgroundInit = null;
+        deferredBillingStart = null;
+        toolBuildGen++;
         if (noisyReceiver != null) {
             try { unregisterReceiver(noisyReceiver); }
             catch (Exception ignored) { }
@@ -1790,15 +1805,79 @@ public class MainActivity extends Activity {
     }
 
     private void updateProBadge() {
+        // v1.28: badge only, cheap, safe on any path. It
+        // used to attach/reload the banner too, and it is
+        // called at launch/resume/PRO changes - exactly
+        // when a tile tap must never wait. Banner show/hide
+        // lives in scheduleAdsAndBilling/updateBanner-
+        // Visibility; only hiding for a fresh PRO grant
+        // (cheap detach) happens here.
         if (proBadge != null) {
             proBadge.setText(isPro() ? "PRO ON" : "PRO");
         }
         refreshPremiumTiles();
-        updateBannerVisibility();
-        if (shellVisible && gateState() == Account.GATE_ENTER
-                && !isPro() && ads != null && bannerContainer != null) {
-            ads.attachBanner(bannerContainer);
+        if (isPro() && bannerView != null) {
+            bannerView.setVisibility(View.GONE);
+            if (ads != null) ads.detachBanner();
         }
+    }
+
+    /** Earliest moment background bursts may start: 3s
+     *  after the first work screen opened (user already
+     *  working, his rule), else 8s after launch idle. */
+    private long backgroundEarliestMs() {
+        long idle = Math.max(launchMs, firstHomeMs) + 8000;
+        if (firstWorkOpenedMs > 0) {
+            return Math.min(idle, firstWorkOpenedMs + 3000);
+        }
+        return idle;
+    }
+
+    /** Server PRO recheck, security checks, temp cleanup,
+     *  verify recheck: deferred + coalesced, never on the
+     *  launch/resume/tile-tap path. */
+    private void scheduleBackgroundInit() {
+        if (deferredBackgroundInit != null
+                && firstWorkOpenedMs == 0) return;
+        if (deferredBackgroundInit != null) {
+            // Work opened: move the step earlier (3s after
+            // entry), still never on the tap itself.
+            adsStartHandler.removeCallbacks(
+                    deferredBackgroundInit);
+            deferredBackgroundInit = null;
+        }
+        long delay = Math.max(0,
+                backgroundEarliestMs()
+                        - System.currentTimeMillis());
+        deferredBackgroundInit = new Runnable() {
+            @Override public void run() {
+                deferredBackgroundInit = null;
+                if (isFinishing() || isDestroyed()) return;
+                if (gateState() != Account.GATE_ENTER) return;
+                boolean first = !backgroundInitDone;
+                backgroundInitDone = true;
+                try { refreshServerPro(); }
+                catch (Throwable ignored) { }
+                if (first) {
+                    try { cleanupTempFilesAsync(); }
+                    catch (Throwable ignored) { }
+                    try { runSecurityChecks(); }
+                    catch (Throwable ignored) { }
+                }
+                // Back from the mail app after tapping the
+                // verify link: recheck silently (throttled).
+                long nowMs = System.currentTimeMillis();
+                if (!knownEmailVerified()
+                        && !ServerAuth.currentEmail().isEmpty()
+                        && nowMs - verifyResumeCheckedMs
+                                > 30000L) {
+                    verifyResumeCheckedMs = nowMs;
+                    checkVerificationAgain(false);
+                }
+            }
+        };
+        adsStartHandler.postDelayed(deferredBackgroundInit,
+                delay);
     }
 
     /**
@@ -1812,10 +1891,26 @@ public class MainActivity extends Activity {
      *  initialised, only the cheap banner reload runs now. */
     private void scheduleAdsAndBilling() {
         if (ads != null && ads.isInitialized()) {
-            try { ads.reloadBanner(); } catch (Throwable ignored) { }
+            try {
+                if (bannerContainer != null && !isPro()) {
+                    ads.attachBanner(bannerContainer);
+                }
+                ads.reloadBanner();
+            } catch (Throwable ignored) { }
             return;
         }
-        if (deferredAdsStart != null) return;
+        if (deferredAdsStart != null
+                && firstWorkOpenedMs == 0) return;
+        if (deferredAdsStart != null) {
+            adsStartHandler.removeCallbacks(deferredAdsStart);
+            deferredAdsStart = null;
+        }
+        // v1.28: first start waits for backgroundEarliestMs
+        // (working or idle), retries keep 10s spacing.
+        long delay = adsStartRetries == 0
+                ? Math.max(0, backgroundEarliestMs()
+                        - System.currentTimeMillis())
+                : 10000;
         deferredAdsStart = new Runnable() {
             @Override public void run() {
                 deferredAdsStart = null;
@@ -1833,8 +1928,7 @@ public class MainActivity extends Activity {
                 }
             }
         };
-        adsStartHandler.postDelayed(deferredAdsStart,
-                adsStartRetries == 0 ? 2500 : 10000);
+        adsStartHandler.postDelayed(deferredAdsStart, delay);
     }
 
     private void ensureAdsAndBilling() {
@@ -1874,6 +1968,32 @@ public class MainActivity extends Activity {
             ads.reloadBanner();
         }
         if (adsBillingStarted) return; // billing starts once
+        // v1.28: Billing connects in its own later step,
+        // never in the same main-thread burst as ads init
+        // (that burst ate tile taps on the Vivo). Explicit
+        // demand (PRO screen / Save) starts it at once via
+        // startBillingNow().
+        if (!userDemand) {
+            if (deferredBillingStart == null) {
+                deferredBillingStart = new Runnable() {
+                    @Override public void run() {
+                        deferredBillingStart = null;
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        startBillingNow();
+                    }
+                };
+                adsStartHandler.postDelayed(
+                        deferredBillingStart, 6000);
+            }
+            return;
+        }
+        startBillingNow();
+    }
+
+    private void startBillingNow() {
+        if (adsBillingStarted) return;
         adsBillingStarted = true;
         if (billing == null) {
             billing = new BillingManager(this, new BillingManager.Listener() {
@@ -1933,6 +2053,7 @@ public class MainActivity extends Activity {
         }
         updateProBadge();
         scheduleProRefresh();
+        scheduleAdsAndBilling(); // banner returns
     }
 
     /** Watch Ads reward: PRO (no ads) 24h, HMAC-locked. */
@@ -2124,6 +2245,28 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Any active network at all, even before its
+     *  capabilities validate (launch on slow internet).
+     *  Opening a work screen must not dead-tap while the
+     *  network state is still settling; the Save ad gate
+     *  still checks hasInternet() strictly. */
+    private boolean hasAnyNetwork() {
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= 23) {
+                return cm.getActiveNetwork() != null;
+            }
+            android.net.NetworkInfo info =
+                    cm.getActiveNetworkInfo();
+            return info != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     /** Dim PRO tiles only while offline AND not PRO: a
      *  cached PRO grant keeps PRO work screens open and
      *  undimmed offline (v1.25 login-once rule). */
@@ -2224,7 +2367,8 @@ public class MainActivity extends Activity {
         frame.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(final View v) {
                 if (!ProLogic.tileOpensOffline(premium,
-                        hasInternet(), isPro())) {
+                        hasInternet() || hasAnyNetwork(),
+                        isPro())) {
                     // Free + PRO feature + offline: clear
                     // message, never silent nothing. Cached
                     // PRO opens the screen offline (v1.25).
@@ -5669,6 +5813,7 @@ public class MainActivity extends Activity {
                 watchBtn.setEnabled(false);
                 watchBtn.setAlpha(0.45f);
                 statusText.setText(T("កំពុងផ្ទុក Ads…"));
+                ensureAdsAndBilling(true);
                 if (ads == null) {
                     statusText.setText(
                             T("Ads ផ្ទុកមិនបានទេ — សូមសាកម្តងទៀតពេលក្រោយ"));
@@ -5761,6 +5906,7 @@ public class MainActivity extends Activity {
     private void showProScreen() {
         if (blockIfSaving()) return;
         ensureAdsAndBilling();
+        startBillingNow(); // price needed on this screen
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(20), dp(10), dp(20), dp(6));
@@ -5798,6 +5944,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 busy("");
                 ensureAdsAndBilling();
+                startBillingNow();
                 if (billing == null) {
                     toast(T("ទិញមិនបានទេ — សូមសាកម្តងទៀត"));
                     return;
@@ -5814,6 +5961,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 busy("");
                 ensureAdsAndBilling();
+                startBillingNow();
                 if (billing != null) billing.restore();
                 else toast(T("រកមិនឃើញ PRO ដែលបានទិញទេ"));
             }
@@ -5877,8 +6025,15 @@ public class MainActivity extends Activity {
         return "Audio Editor";
     }
 
-    private void openTool(String op, boolean keepFiles) {
+    private void openTool(final String op, boolean keepFiles) {
         if (blockIfSaving()) return;
+        if (firstWorkOpenedMs == 0) {
+            firstWorkOpenedMs = System.currentTimeMillis();
+            // Ads/server prepare behind the work screen,
+            // staggered, never before this tap lands.
+            scheduleAdsAndBilling();
+            scheduleBackgroundInit();
+        }
         // Preserve settings + preview position across rebuilds
         // (picker return, ad, navigation). The new screen's
         // liveRow adopts the preview if the files still match,
@@ -5892,11 +6047,15 @@ public class MainActivity extends Activity {
         busyViews.clear();
         files = toolFiles.open(op, keepFiles);
         currentOp = op;
-        // v1.20: build the whole screen FIRST, swap views
-        // LAST. If building throws, home stays visible and
-        // openToolSafe reports it instead of a blank screen.
-
-        ScrollView sv = new ScrollView(this);
+        // v1.28 (Lyly: tap before banner pops = nothing
+        // opens): swap to the work screen shell (back +
+        // title) IMMEDIATELY in this tap, build the body
+        // next frame. The tap always visibly lands; a
+        // slow body build or background ads burst can
+        // never make it look dead. Generation guard: back
+        // / another tile before the body builds cancels it.
+        final int gen = ++toolBuildGen;
+        final ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(NAVY);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -5918,7 +6077,45 @@ public class MainActivity extends Activity {
         t.setPadding(dp(8), 0, 0, 0);
         head.addView(t);
         col.addView(head);
+        final LinearLayout bodyCol = col;
+        if (toolView != null) { content.removeView(toolView); }
+        toolView = sv;
+        content.addView(toolView);
+        createView.setVisibility(View.GONE);
+        outputsView.setVisibility(View.GONE);
+        navCreate.setTextColor(CYAN);
+        navOutputs.setTextColor(0xFF8A93B8);
+        sv.post(new Runnable() {
+            @Override public void run() {
+                if (gen != toolBuildGen || toolView != sv
+                        || !op.equals(currentOp)
+                        || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                try {
+                    buildToolBody(op, bodyCol);
+                } catch (Throwable t) {
+                    Log.d("AudioEditorAds",
+                            "tool body failed: " + t);
+                    toast(T("បើកផ្ទាំងនេះមិនបានទេ សូមសាកម្តងទៀត")
+                            + " [" + t.getClass()
+                                    .getSimpleName() + "]");
+                    goHome();
+                    return;
+                }
+                restoreToolState(op);
+                Integer scrollY = scrollByOp.get(op);
+                if (scrollY != null && scrollY > 0) {
+                    sv.scrollTo(0, scrollY);
+                }
+                if (liveSync != null && live != null) {
+                    liveSync.run();
+                }
+            }
+        });
+    }
 
+    private void buildToolBody(String op, LinearLayout col) {
         if (OP_TRIM.equals(op)) buildTrimScreen(col);
         else if (OP_SPLIT.equals(op)) buildSplitScreen(col);
         else if (OP_MERGE.equals(op)) buildMergeScreen(col);
@@ -5936,23 +6133,6 @@ public class MainActivity extends Activity {
         else if (OP_REC.equals(op)) buildRecorderScreen(col);
         else if (OP_MASTER.equals(op)) buildMasteringScreen(col);
         else buildWavScreen(col);
-
-        if (toolView != null) { content.removeView(toolView); }
-        toolView = sv;
-        content.addView(toolView);
-        createView.setVisibility(View.GONE);
-        outputsView.setVisibility(View.GONE);
-        navCreate.setTextColor(CYAN);
-        navOutputs.setTextColor(0xFF8A93B8);
-        restoreToolState(op);
-        Integer scrollY = scrollByOp.get(op);
-        if (scrollY != null && scrollY > 0) {
-            final int y = scrollY;
-            sv.post(new Runnable() {
-                @Override public void run() { sv.scrollTo(0, y); }
-            });
-        }
-        if (liveSync != null && live != null) liveSync.run();
     }
 
     private EditText outputNameField(LinearLayout parent, String defaultPrefix) {
