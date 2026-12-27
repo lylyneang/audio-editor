@@ -231,9 +231,22 @@ public final class AdsManager {
         initialized = true;
         MobileAds.initialize(activity, status -> {
             Log.d("AudioEditorAds", "MobileAds init: " + status);
+            // v1.28: banner first, fullscreen preloads in
+            // later staggered steps. Loading all three in
+            // this one callback burst the main thread on
+            // the Vivo and ate tile taps before the banner
+            // popped. Save/Watch demand loads on tap anyway.
             loadBanner();
-            loadInterstitial();
-            loadRewarded();
+            bannerHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    loadInterstitial();
+                }
+            }, 4000);
+            bannerHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    loadRewarded();
+                }
+            }, 8000);
             drainReady(true);
         });
     }

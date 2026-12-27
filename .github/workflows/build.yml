@@ -68,10 +68,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp build/outputs/apk/release/*.apk AudioEditor-v1.27-code28-20261227.apk
-          cp build/outputs/bundle/release/*.aab AudioEditor-v1.27-code28-20261227.aab
-          ls -l AudioEditor-v1.27-code28-20261227.apk AudioEditor-v1.27-code28-20261227.aab
-          gh release create v1.27-code28 AudioEditor-v1.27-code28-20261227.apk AudioEditor-v1.27-code28-20261227.aab --title "Audio Editor v1.27 code28" --notes "TEST AdMob IDs. v1.25: login once, use offline - cached verified session opens the app with no internet and no forced re-login, normal work screens open offline, cached PRO grant (Server/subscription/Watch-Ads) opens PRO work screens and saves directly offline, Free PRO tiles/save still need internet for ads. Hardening: domain-separated HMAC for cached Server PRO (no tag transplant), no client PRO test toggle, Play purchase must be PURCHASED pro_monthly with signature, Server PRO rechecked online on resume so revoked grants are removed." || gh release upload v1.27-code28 AudioEditor-v1.27-code28-20261227.apk AudioEditor-v1.27-code28-20261227.aab --clobber
+          cp build/outputs/apk/release/*.apk AudioEditor-v1.28-code29-20261227.apk
+          cp build/outputs/bundle/release/*.aab AudioEditor-v1.28-code29-20261227.aab
+          ls -l AudioEditor-v1.28-code29-20261227.apk AudioEditor-v1.28-code29-20261227.aab
+          gh release create v1.28-code29 AudioEditor-v1.28-code29-20261227.apk AudioEditor-v1.28-code29-20261227.aab --title "Audio Editor v1.28 code29" --notes "TEST AdMob IDs. v1.28: work screens open immediately on tap before banner; ads/billing/server/security deferred and staggered behind work, never blocking entry. Save ads unchanged: PRO feature 3, normal 1, PRO immediate." || gh release upload v1.28-code29 AudioEditor-v1.28-code29-20261227.apk AudioEditor-v1.28-code29-20261227.aab --clobber
 
   tile-tap-test:
     runs-on: ubuntu-latest
