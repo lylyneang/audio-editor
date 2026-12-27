@@ -158,12 +158,13 @@ public class TileTapTest {
         UiObject2 choose = device.wait(
                 Until.findObject(By.desc("Select file 1")), 10000);
         assertNotNull("Merge Choose button not visible", choose);
-        // Button text renders ALL CAPS; count by description.
+        // v1.29: pick button is single-line, so its text
+        // renders as "Choose" (not ALL CAPS); count by desc.
         assertNotNull("Second Merge pick button missing",
                 device.findObject(By.desc("Select file 2")));
         assertNotNull("Merge Choose text not visible",
-                device.findObject(By.text("CHOOSE")));
-        UiObject2 btn = device.findObject(By.text("CHOOSE"));
+                device.findObject(By.text("Choose")));
+        UiObject2 btn = device.findObject(By.text("Choose"));
         btn.click();
         // Picker/chooser leaves our package (DocumentsUI or
         // the system chooser); either proves the tap worked.
