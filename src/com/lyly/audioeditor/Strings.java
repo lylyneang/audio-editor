@@ -180,6 +180,9 @@ public final class Strings {
   M.put("ជ្រើសឯកសារសម្លេង", new String[]{"Select audio file","Pilih file audio","选择音频文件","Chọn tệp âm thanh","เลือกไฟล์เสียง","오디오 파일 선택","音声ファイルを選択","Sélectionner un fichier audio"});
   M.put("ជ្រើសឯកសារសម្លេង ឬវីដេអូ", new String[]{"Select audio or video file","Pilih file audio atau video","选择音频或视频文件","Chọn tệp âm thanh hoặc video","เลือกไฟล์เสียงหรือวิดีโอ","오디오 또는 동영상 파일 선택","音声または動画ファイルを選択","Sélectionner un fichier audio ou vidéo"});
   M.put("ជ្រើសឯកសារសិន", new String[]{"Select a file first","Pilih file dulu","请先选择文件","Chọn tệp trước","เลือกไฟล์ก่อน","파일을 먼저 선택하세요","ファイルを先に選択","Sélectionnez d'abord un fichier"});
+  M.put("ឡើង", new String[]{"Up","Naik","上移","Lên","ขึ้น","위","上","Haut"});
+  M.put("ចុះ", new String[]{"Down","Turun","下移","Xuống","ลง","아래","下","Bas"});
+  M.put("ជ្រើសហើយ៖ %d ឯកសារ", new String[]{"Selected: %d files","Dipilih: %d file","已选择：%d 个文件","Đã chọn: %d tệp","เลือกแล้ว: %d ไฟล์","선택됨: %d개 파일","選択済み: %d ファイル","Sélectionnés : %d fichiers"});
   M.put("ជ្រើសឯកសារហើយ ", new String[]{"File selected ","File dipilih ","已选择文件 ","Đã chọn tệp ","เลือกไฟล์แล้ว ","파일 선택됨 ","ファイル選択済み ","Fichier sélectionné "});
   M.put("ជ្រើស៖ ", new String[]{"Select: ","Pilih: ","选择： ","Chọn: ","เลือก: ","선택: ","選択： ","Sélectionner : "});
   M.put("ឈប់ចាក់", new String[]{"Stop playback","Hentikan pemutaran","停止播放","Dừng phát","หยุดเล่น","재생 중지","再生を停止","Arrêter la lecture"});

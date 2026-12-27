@@ -173,6 +173,9 @@ public class MainActivity extends Activity {
     private File pendingSaveAs;
     private BroadcastReceiver noisyReceiver;
     private int pendingPickSlot = -1;
+    // v1.29: after picking in Merge, reopen at the top so the
+    // selected-files list is on screen, not scrolled away.
+    private boolean scrollTopOnNextOpen;
     private MediaPlayer player;
     // v1.15 live preview (real-time DSP while playing)
     private volatile LivePreview live;
@@ -1144,7 +1147,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.28");
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.29");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -1153,7 +1156,7 @@ public class MainActivity extends Activity {
         // state + last error), UI stays clean otherwise.
         subtitle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                toast("v1.28 tiles=" + homeTileCount() + " internet=" + hasInternet()
+                toast("v1.29 tiles=" + homeTileCount() + " internet=" + hasInternet()
                         + " pro=" + isPro() + " "
                         + (ads == null ? "ads=none"
                                 : ads.diagnostics()));
@@ -3348,6 +3351,9 @@ public class MainActivity extends Activity {
         pendingPickSlot = -1;
         toast(T("ជ្រើសឯកសារហើយ ") + fileName(data.getData()));
         // Rebuild with sliders/text/scroll preserved (snapshot).
+        // Merge: go to the top so the picked file's name in the
+        // list is visible at once (Lyly v1.29).
+        if (OP_MERGE.equals(currentOp)) scrollTopOnNextOpen = true;
         if (currentOp != null) openTool(currentOp, true);
     }
 
@@ -6043,6 +6049,10 @@ public class MainActivity extends Activity {
         // own slots. Other tools' slots are never touched.
         leaveMicTools(op);
         captureToolState();
+        if (scrollTopOnNextOpen) {
+            scrollTopOnNextOpen = false;
+            scrollByOp.put(op, 0);
+        }
         pausePlayer();
         busyViews.clear();
         files = toolFiles.open(op, keepFiles);
@@ -6557,21 +6567,53 @@ public class MainActivity extends Activity {
         lp.softLimitOn = false; // crossfade gains sum to 1, as export
         if (files.isEmpty()) { files.add(null); files.add(null); }
         LinearLayout c1 = card(T("១. បញ្ជីឯកសារ (តាមលំដាប់ភ្ជាប់)"));
+        // v1.29 (Lyly: "Merge ពេលជ្រើស សម្លេងរួច បង្ហាញអោយឃើញផង"):
+        // the picked names were squeezed into the same row as
+        // the 4 buttons (Choose/up/down/X), leaving ~1/3 of the
+        // width, and first showed a code like "audio:12345".
+        // Now: count on top, each name full-width on its own
+        // line (bold, wraps), buttons on the line below.
+        TextView countLine = label(String.format(Locale.US,
+                T("ជ្រើសហើយ៖ %d ឯកសារ"), pickedCount()));
+        countLine.setTextColor(CYAN);
+        countLine.setTextSize(15);
+        countLine.setTypeface(Typeface.DEFAULT_BOLD);
+        c1.addView(countLine);
         double totalDur = 0;
         boolean totalUnknown = false;
         for (int i = 0; i < files.size(); i++) {
             final int slot = i;
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            TextView nm = label((i + 1) + ". " + fileName(fileAt(i)));
-            if (fileAt(i) != null) {
-                requestFileName(fileAt(i), nm, (i + 1) + ". ");
+            Uri uri = fileAt(i);
+            LinearLayout block = new LinearLayout(this);
+            block.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams blockLp =
+                    new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            blockLp.setMargins(0, dp(6), 0, dp(6));
+            block.setLayoutParams(blockLp);
+            // Full-width name line. Until the real display name
+            // arrives, say "selected" -- never a uri code.
+            String cached = uri == null ? null
+                    : nameCache.get(uri.toString());
+            TextView nm = label((i + 1) + ". " + (uri == null
+                    ? T("មិនទាន់ជ្រើស")
+                    : cached != null ? cached
+                    : T("ជ្រើសឯកសារហើយ ") + "..."));
+            nm.setTextSize(16);
+            nm.setTypeface(Typeface.DEFAULT_BOLD);
+            nm.setTextColor(uri == null ? MUTED : Color.WHITE);
+            nm.setPadding(dp(12), dp(10), dp(12), dp(10));
+            GradientDrawable nameBg = new GradientDrawable();
+            nameBg.setColor(PANEL2);
+            nameBg.setCornerRadius(dp(10));
+            if (uri != null) nameBg.setStroke(dp(1), CYAN);
+            nm.setBackground(nameBg);
+            if (uri != null) {
+                requestFileName(uri, nm, (i + 1) + ". ");
             }
-            // v1.21: the whole name row is the pick target too,
-            // and the pick button MUST have visible text. It
-            // shipped with empty text + transparent background
-            // (invisible), so Merge songs could not be picked.
+            // The whole name line is the pick target too, and
+            // the pick button MUST have visible text (v1.21).
             nm.setClickable(true);
             nm.setContentDescription(T("ជ្រើសឯកសារទី ") + (i + 1));
             nm.setOnClickListener(new View.OnClickListener() {
@@ -6580,8 +6622,16 @@ public class MainActivity extends Activity {
                     pickFile("audio/*", T("ជ្រើសឯកសារសម្លេង"));
                 }
             });
-            row.addView(nm, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            Button pickBtn = smallBtn(T("ជ្រើស"), T("ជ្រើសឯកសារទី ") + (i + 1), new View.OnClickListener() {
+            block.addView(nm, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            Button pickBtn = smallBtn(uri == null
+                    ? T("ជ្រើស") : T("ប្តូរឯកសារ"),
+                    T("ជ្រើសឯកសារទី ") + (i + 1),
+                    new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     pendingPickSlot = slot;
                     pickFile("audio/*", T("ជ្រើសឯកសារសម្លេង"));
@@ -6593,8 +6643,10 @@ public class MainActivity extends Activity {
             pickBg.setCornerRadius(dp(10));
             pickBg.setStroke(dp(1), CYAN);
             pickBtn.setBackground(pickBg);
-            row.addView(pickBtn);
-            row.addView(smallBtn("↑", T("រំកិលឡើង"), new View.OnClickListener() {
+            pickBtn.setSingleLine(true);
+            row.addView(pickBtn, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
+            Button upBtn = smallBtn(T("ឡើង"), T("រំកិលឡើង"), new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     if (slot > 0) {
                         Uri tmp = files.get(slot - 1);
@@ -6603,8 +6655,10 @@ public class MainActivity extends Activity {
                         openTool(OP_MERGE, true);
                     } else toast(T("នៅលើគេហើយ"));
                 }
-            }));
-            row.addView(smallBtn("↓", T("រំកិលចុះ"), new View.OnClickListener() {
+            });
+            row.addView(upBtn, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button downBtn = smallBtn(T("ចុះ"), T("រំកិលចុះ"), new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     if (slot < files.size() - 1) {
                         Uri tmp = files.get(slot + 1);
@@ -6613,16 +6667,21 @@ public class MainActivity extends Activity {
                         openTool(OP_MERGE, true);
                     } else toast(T("នៅក្រោមគេហើយ"));
                 }
-            }));
-            row.addView(smallBtn("X", T("ដកចេញពីបញ្ជី"), new View.OnClickListener() {
+            });
+            row.addView(downBtn, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button xBtn = smallBtn("X", T("ដកចេញពីបញ្ជី"), new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     if (files.size() > 2) { files.remove(slot); openTool(OP_MERGE, true); }
                     else { files.set(slot, null); openTool(OP_MERGE, true); }
                 }
-            }));
-            c1.addView(row);
-            if (fileAt(i) != null) {
-                double d = probeDur(fileAt(i));
+            });
+            row.addView(xBtn, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            block.addView(row);
+            c1.addView(block);
+            if (uri != null) {
+                double d = probeDur(uri);
                 if (d > 0) totalDur += d;
                 else totalUnknown = true;
             }

@@ -68,10 +68,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp build/outputs/apk/release/*.apk AudioEditor-v1.28-code29-20261227.apk
-          cp build/outputs/bundle/release/*.aab AudioEditor-v1.28-code29-20261227.aab
-          ls -l AudioEditor-v1.28-code29-20261227.apk AudioEditor-v1.28-code29-20261227.aab
-          gh release create v1.28-code29 AudioEditor-v1.28-code29-20261227.apk AudioEditor-v1.28-code29-20261227.aab --title "Audio Editor v1.28 code29" --notes "TEST AdMob IDs. v1.28: work screens open immediately on tap before banner; ads/billing/server/security deferred and staggered behind work, never blocking entry. Save ads unchanged: PRO feature 3, normal 1, PRO immediate." || gh release upload v1.28-code29 AudioEditor-v1.28-code29-20261227.apk AudioEditor-v1.28-code29-20261227.aab --clobber
+          cp build/outputs/apk/release/*.apk AudioEditor-v1.29-code30-20261227.apk
+          cp build/outputs/bundle/release/*.aab AudioEditor-v1.29-code30-20261227.aab
+          ls -l AudioEditor-v1.29-code30-20261227.apk AudioEditor-v1.29-code30-20261227.aab
+          gh release create v1.29-code30 AudioEditor-v1.29-code30-20261227.apk AudioEditor-v1.29-code30-20261227.aab --title "Audio Editor v1.29 code30" --notes "TEST AdMob IDs. v1.29: Merge shows selected files clearly - count line, each file name full-width in order, buttons below the name, screen returns to top after picking so the list is visible. Save ads unchanged: PRO feature 3, normal 1, PRO immediate." || gh release upload v1.29-code30 AudioEditor-v1.29-code30-20261227.apk AudioEditor-v1.29-code30-20261227.aab --clobber
 
   tile-tap-test:
     runs-on: ubuntu-latest
