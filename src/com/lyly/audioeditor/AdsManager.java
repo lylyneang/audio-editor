@@ -65,6 +65,15 @@ public final class AdsManager {
     private final Activity activity;
     private boolean consentInFlight;
     private long lastConsentTryMs;
+    // v1.27 (Lyly: right after opening, work screens would
+    // not open until ads loaded): the UMP consent form must
+    // NEVER appear on the launch/home path. On old Play
+    // Services its invisible activity eats every touch.
+    // Background init only refreshes consent info silently;
+    // the form shows only on explicit ad demand (Save gate,
+    // Watch Ads tap, privacy options), at most once a minute.
+    private boolean consentFormWanted;
+    private long lastConsentFormMs;
     private boolean initialized;
     private final List<Ready> readyWaiters = new ArrayList<Ready>();
     private AdView banner;
@@ -127,37 +136,71 @@ public final class AdsManager {
             return;
         }
         if (onReady != null) readyWaiters.add(onReady);
-        long now = System.currentTimeMillis();
+        if (force) consentFormWanted = true;
+        final ConsentInformation consent =
+                UserMessagingPlatform.getConsentInformation(activity);
+        // Consent already allows ads (cached from an earlier
+        // session): start ads at once, no consent form, no
+        // invisible activity over the home screen. This is
+        // the normal launch path.
+        if (consent.canRequestAds()) {
+            consentFormWanted = false;
+            startAds(consent);
+            return;
+        }
         if (consentInFlight) return;
+        long now = System.currentTimeMillis();
         if (!force && lastConsentTryMs > 0
                 && now - lastConsentTryMs < CONSENT_RETRY_GAP_MS) {
-            drainReady(canRequestAds());
+            drainReady(false);
             return;
         }
         consentInFlight = true;
         lastConsentTryMs = now;
-        final ConsentInformation consent =
-                UserMessagingPlatform.getConsentInformation(activity);
         ConsentRequestParameters params =
                 new ConsentRequestParameters.Builder().build();
         consent.requestConsentInfoUpdate(activity, params,
                 new ConsentInformation.OnConsentInfoUpdateSuccessListener() {
                     @Override public void onConsentInfoUpdateSuccess() {
-                        UserMessagingPlatform.loadAndShowConsentFormIfRequired(
-                                activity,
-                                new ConsentForm.OnConsentFormDismissedListener() {
-                                    @Override public void onConsentFormDismissed(
-                                            FormError error) {
-                                        consentInFlight = false;
-                                        startAds(consent);
-                                    }
-                                });
+                        consentInFlight = false;
+                        if (consent.canRequestAds()) {
+                            consentFormWanted = false;
+                            startAds(consent);
+                        } else if (consentFormWanted
+                                && System.currentTimeMillis()
+                                        - lastConsentFormMs
+                                        >= CONSENT_RETRY_GAP_MS) {
+                            // Explicit ad demand only: the user
+                            // tapped Save / Watch Ads, so showing
+                            // the form now cannot block work entry.
+                            consentFormWanted = false;
+                            lastConsentFormMs =
+                                    System.currentTimeMillis();
+                            UserMessagingPlatform
+                                .loadAndShowConsentFormIfRequired(
+                                    activity,
+                                    new ConsentForm
+                                        .OnConsentFormDismissedListener() {
+                                        @Override public void
+                                                onConsentFormDismissed(
+                                                FormError error) {
+                                            startAds(consent);
+                                        }
+                                    });
+                        } else {
+                            // Background launch path: form stays
+                            // pending, app fully usable, banner
+                            // slot stays collapsed. Never block.
+                            consentFormWanted = false;
+                            drainReady(false);
+                        }
                     }
                 },
                 new ConsentInformation.OnConsentInfoUpdateFailureListener() {
                     @Override public void onConsentInfoUpdateFailure(
                             FormError error) {
                         consentInFlight = false;
+                        consentFormWanted = false;
                         lastBannerError = "consent "
                                 + (error == null ? "?"
                                         : error.getErrorCode()
@@ -231,6 +274,24 @@ public final class AdsManager {
      * a fresh load happens only if none ever loaded.
      */
     public void attachBanner(FrameLayout container) {
+        bannerParent = container;
+        // v1.27: do not create the AdView (a WebView) on the
+        // launch path. Remember the slot only; the view is
+        // created after ads initialise, in the background,
+        // while the user is already working. The slot stays
+        // collapsed (GONE) until an ad actually loads, so it
+        // can never cover or intercept tile taps.
+        if (!initialized) return;
+        ensureBannerView();
+        if (bannerLoaded) {
+            container.setVisibility(android.view.View.VISIBLE);
+        } else {
+            loadBanner();
+        }
+    }
+
+    /** Create + attach the AdView once ads are ready. */
+    private void ensureBannerView() {
         if (banner == null) {
             banner = new AdView(activity);
             banner.setAdUnitId(AdsConfig.BANNER_UNIT_ID);
@@ -274,21 +335,17 @@ public final class AdsManager {
                 }
             });
         }
-        if (bannerParent == container && banner.getParent() == container) {
-            if (initialized && !bannerLoaded) loadBanner();
-            return;
+        if (bannerParent != null
+                && banner.getParent() != bannerParent) {
+            if (banner.getParent() != null) {
+                ((ViewGroup) banner.getParent()).removeView(banner);
+            }
+            float density = activity.getResources()
+                    .getDisplayMetrics().density;
+            bannerParent.addView(banner, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (int) (50 * density + 0.5f)));
         }
-        if (banner.getParent() != null) {
-            ((ViewGroup) banner.getParent()).removeView(banner);
-        }
-        bannerParent = container;
-        // Fixed 50dp, clipped in slot: never expands over tiles.
-        float density = activity.getResources()
-                .getDisplayMetrics().density;
-        container.addView(banner, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                (int) (50 * density + 0.5f)));
-        if (initialized && !bannerLoaded) loadBanner();
     }
 
     /** Remove the banner (PRO / auth screen): no ad over login. */
@@ -308,7 +365,12 @@ public final class AdsManager {
     }
 
     private void loadBanner() {
-        if (banner == null || bannerLoading || bannerLoaded) return;
+        if (bannerParent == null || bannerLoading) return;
+        if (bannerLoaded) {
+            bannerParent.setVisibility(android.view.View.VISIBLE);
+            return;
+        }
+        ensureBannerView();
         bannerLoading = true;
         Log.d("AudioEditorAds", "banner loadAd");
         banner.loadAd(new AdRequest.Builder().build());
@@ -316,11 +378,23 @@ public final class AdsManager {
 
     /** Reload on resume/home: init if needed, else load. */
     public void reloadBanner() {
-        if (bannerLoaded || bannerLoading) return;
-        if (!initialized) {
-            init(false, null);
+        if (bannerLoading) return;
+        if (bannerLoaded) {
+            // Already-loaded banner returning to the slot
+            // (e.g. back from auth/PRO): show it again at
+            // once; no new load callback will fire.
+            if (bannerParent != null) {
+                ensureBannerView();
+                bannerParent.setVisibility(
+                        android.view.View.VISIBLE);
+            }
             return;
         }
+        // v1.27: never initialise consent/ads from a banner
+        // reload. updateProBadge/updateBannerVisibility call
+        // this 400ms after launch; init belongs only to the
+        // deferred background start or explicit ad demand.
+        if (!initialized) return;
         loadBanner();
     }
 
