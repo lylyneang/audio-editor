@@ -257,6 +257,16 @@ public class MainActivity extends Activity {
     // (v1.17+) can put an invisible consent activity over the
     // home screen on old Play Services, eating every touch.
     private boolean adsBillingStarted;
+    // v1.27 (Lyly: right after opening, work screens would
+    // not open until ads loaded): ads/billing NEVER start on
+    // the launch path. Home tiles work immediately; ads
+    // prepare in the background a few seconds later, while
+    // the user is already working (his standing rule).
+    private final Handler adsStartHandler =
+            new Handler(Looper.getMainLooper());
+    private Runnable deferredAdsStart;
+    private int adsStartRetries;
+    private long launchMs;
     // v1.20 (Lyly): no internet = PRO features closed,
     // only non-PRO features open (everyone, incl. paid PRO).
     private final List<View> premiumTiles = new ArrayList<View>();
@@ -461,6 +471,23 @@ public class MainActivity extends Activity {
                                          boolean justSent) {
         if (isFinishing() || isDestroyed()
                 || verifyDialogShowing) return;
+        // v1.27: a cached-start prompt must never land on
+        // the launch path or over a work screen (Lyly could
+        // not open work screens right after opening). Wait
+        // for an idle moment on home; fresh login prompts
+        // immediately as before.
+        if (!freshLogin && (currentOp != null
+                || System.currentTimeMillis() - launchMs < 6000)) {
+            adsStartHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (!isFinishing() && !isDestroyed()
+                            && currentOp == null) {
+                        promptEmailVerification(false, justSent);
+                    }
+                }
+            }, 6000);
+            return;
+        }
         long now = System.currentTimeMillis();
         boolean hasServerUser =
                 !ServerAuth.currentEmail().isEmpty();
@@ -896,6 +923,19 @@ public class MainActivity extends Activity {
     /** Local account exists but no server account yet: offer
      *  migration once a day, never blocking the app. */
     private void maybePromptServerMigration() {
+        // v1.27: never modal over home at launch / work.
+        if (currentOp != null
+                || System.currentTimeMillis() - launchMs < 6000) {
+            adsStartHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (!isFinishing() && !isDestroyed()
+                            && currentOp == null) {
+                        maybePromptServerMigration();
+                    }
+                }
+            }, 6000);
+            return;
+        }
         if (!hasAccount() || serverLinked() || !hasInternet()
                 || gateState() != Account.GATE_ENTER
                 || isFinishing() || isDestroyed()) return;
@@ -999,6 +1039,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        launchMs = System.currentTimeMillis();
         migrateSecurity();
         if (prefs().contains("app_language")) {
             Strings.lang = prefs().getInt("app_language", 0);
@@ -1086,7 +1127,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.26");
+        subtitle.setText(T("កម្មវិធីកែសម្លេង របស់ Lyly") + "  v1.27");
         subtitle.setTextColor(MUTED);
         subtitle.setTextSize(13);
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
@@ -1095,7 +1136,7 @@ public class MainActivity extends Activity {
         // state + last error), UI stays clean otherwise.
         subtitle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                toast("v1.26 tiles=" + homeTileCount() + " internet=" + hasInternet()
+                toast("v1.27 tiles=" + homeTileCount() + " internet=" + hasInternet()
                         + " pro=" + isPro() + " "
                         + (ads == null ? "ads=none"
                                 : ads.diagnostics()));
@@ -1244,6 +1285,11 @@ public class MainActivity extends Activity {
         try {
             if (gateState() != Account.GATE_ENTER) return;
             if (currentOp != null) return;
+            // v1.27: Outputs tab also has currentOp == null;
+            // never bounce the user off it back home.
+            if (outputsView != null
+                    && outputsView.getVisibility()
+                            == View.VISIBLE) return;
             if (createView == null || createView.getParent() == null
                     || premiumTiles.isEmpty()) {
                 // Rebuild home from scratch as last resort.
@@ -1399,7 +1445,7 @@ public class MainActivity extends Activity {
         leaveMicTools(null);
         cancelPendingInterstitial();
         setShellVisible(true);
-        ensureAdsAndBilling();
+        scheduleAdsAndBilling();
         langFromAuth = false;
         captureToolState();
         pausePlayer();
@@ -1534,7 +1580,7 @@ public class MainActivity extends Activity {
         // Re-check subscription ownership (cancel/refund ends
         // PRO); background query stays silent.
         if (gateState() == Account.GATE_ENTER) {
-            ensureAdsAndBilling();
+            scheduleAdsAndBilling();
             if (billing != null) billing.refreshOwnership();
             // Periodic online recheck (throttled 5 min):
             // a revoked Server PRO grant is removed on the
@@ -1558,6 +1604,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         proHandler.removeCallbacks(proRefresh);
+        adsStartHandler.removeCallbacksAndMessages(null);
+        deferredAdsStart = null;
         if (noisyReceiver != null) {
             try { unregisterReceiver(noisyReceiver); }
             catch (Exception ignored) { }
@@ -1758,16 +1806,53 @@ public class MainActivity extends Activity {
      * Consent refusal is retryable; billing ownership is
      * re-queried so cancel/refund ends subscription PRO.
      */
+    /** Background ads/billing start, delayed off the launch
+     *  path and coalesced: home tiles and work screens open
+     *  immediately, ads prepare behind them. If ads already
+     *  initialised, only the cheap banner reload runs now. */
+    private void scheduleAdsAndBilling() {
+        if (ads != null && ads.isInitialized()) {
+            try { ads.reloadBanner(); } catch (Throwable ignored) { }
+            return;
+        }
+        if (deferredAdsStart != null) return;
+        deferredAdsStart = new Runnable() {
+            @Override public void run() {
+                deferredAdsStart = null;
+                if (isFinishing() || isDestroyed()) return;
+                ensureAdsAndBilling();
+                // Offline at launch (or consent still pending):
+                // keep retrying quietly in the background so
+                // the banner/ads arrive when internet does,
+                // without ever blocking the work screens.
+                if ((ads == null || !ads.isInitialized())
+                        && gateState() == Account.GATE_ENTER
+                        && adsStartRetries < 18) {
+                    adsStartRetries++;
+                    scheduleAdsAndBilling();
+                }
+            }
+        };
+        adsStartHandler.postDelayed(deferredAdsStart,
+                adsStartRetries == 0 ? 2500 : 10000);
+    }
+
     private void ensureAdsAndBilling() {
+        ensureAdsAndBilling(false);
+    }
+
+    /** userDemand=true only when the user tapped Save /
+     *  Watch Ads: only then may a consent form appear. */
+    private void ensureAdsAndBilling(boolean userDemand) {
         try {
-            ensureAdsAndBillingInner();
+            ensureAdsAndBillingInner(userDemand);
         } catch (Throwable t) {
             // Ads/billing trouble must never block the app.
             Log.d("AudioEditorAds", "ads/billing init failed: " + t);
         }
     }
 
-    private void ensureAdsAndBillingInner() {
+    private void ensureAdsAndBillingInner(boolean userDemand) {
         if (gateState() != Account.GATE_ENTER) return;
         if (!hasInternet()) return; // retry when online
         if (ads == null) ads = new AdsManager(this);
@@ -1779,7 +1864,7 @@ public class MainActivity extends Activity {
         // (and the banner) never retried all session.
         // AdsManager throttles consent retries itself.
         if (!ads.isInitialized()) {
-            ads.init(false, new AdsManager.Ready() {
+            ads.init(userDemand, new AdsManager.Ready() {
                 @Override public void run(boolean adsAllowed) {
                     updateProBadge();
                     if (ads != null) ads.reloadBanner();
@@ -5341,7 +5426,7 @@ public class MainActivity extends Activity {
                 == ProLogic.GATE_RECOVER_STALE) {
             cancelPendingInterstitial();
         }
-        ensureAdsAndBilling();
+        ensureAdsAndBilling(true);
         boolean ready = ads != null && ads.interstitialReady();
         boolean can = ads != null && ads.canRequestAds();
         int decision = ProLogic.saveAdDecision(isPro(), ready, can,
@@ -5378,7 +5463,7 @@ public class MainActivity extends Activity {
                     finishPendingInterstitial(gen, true);
                     return;
                 }
-                ensureAdsAndBilling();
+                ensureAdsAndBilling(true);
                 if (ads != null && ads.canRequestAds()
                         && ads.interstitialReady()) {
                     saveAdPoll = null;
