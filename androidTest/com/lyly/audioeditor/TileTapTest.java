@@ -181,15 +181,26 @@ public class TileTapTest {
 
     @Test
     public void saveShowsProgressThenDoneAndBackWorks() {
-        // Seed PRO 24h (valid HMAC) so Save runs immediately
+        // Seed PRO 24h (guard-required v2 HMAC + clock
+        // high-water mark) so Save runs immediately
         // with no ads, like a paid/PRO user.
         Context ctx = ApplicationProvider.getApplicationContext();
-        long until = System.currentTimeMillis() + 24L * 3600 * 1000;
+        long nowMs = System.currentTimeMillis();
+        long until = nowMs + 24L * 3600 * 1000;
+        long elapsed = android.os.SystemClock.elapsedRealtime();
+        long boot = android.provider.Settings.Global.getInt(
+                ctx.getContentResolver(),
+                android.provider.Settings.Global.BOOT_COUNT, -1);
         ctx.getSharedPreferences("audio_editor", Context.MODE_PRIVATE)
                 .edit()
                 .putLong("pro_until_ms", until)
                 .putString("pro_hmac",
-                        Security.proTag(until, "test@example.com"))
+                        Security.proTagV2(until, "test@example.com"))
+                .putLong("pro_clock_hwm_ms", nowMs)
+                .putLong("pro_clock_elapsed_ms", elapsed)
+                .putLong("pro_clock_boot", boot)
+                .putString("pro_clock_hmac",
+                        Security.clockTag(nowMs, elapsed, boot))
                 .commit();
         UiObject2 tile = device.wait(
                 Until.findObject(By.desc("Trim")), 20000);
@@ -306,7 +317,9 @@ public class TileTapTest {
         // v1.25 login-once/offline + hardening: seed ONLY a
         // cached server session (no local password record),
         // cached verified email and a cached Server PRO
-        // grant (domain-separated HMAC). Relaunch must enter
+        // grant (legacy domain-separated HMAC: relaunch
+        // must migrate it to the clock-guarded v2 tag).
+        // Relaunch must enter
         // home with no re-login, show PRO ON, and the PRO
         // Sound Mastering work screen must open.
         Context ctx = ApplicationProvider.getApplicationContext();

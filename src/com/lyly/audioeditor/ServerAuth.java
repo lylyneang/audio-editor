@@ -34,6 +34,16 @@ public final class ServerAuth {
 
     private static boolean started;
 
+    /** Trusted server time (Firestore Date header) from the
+     *  latest Server PRO check, 0 when unavailable. Used
+     *  to repair/advance the clock high-water mark and to
+     *  judge grant expiry without trusting the wall clock. */
+    private static volatile long lastServerNowMs;
+
+    public static long lastServerNowMs() {
+        return lastServerNowMs;
+    }
+
     private ServerAuth() { }
 
     public static synchronized void init(Context ctx) {
@@ -256,7 +266,7 @@ public final class ServerAuth {
                 final String uid = u.getUid();
                 new Thread(new Runnable() {
                     @Override public void run() {
-                        long now = System.currentTimeMillis();
+                        lastServerNowMs = 0L;
                         long best = 0;
                         boolean anyOk = false;
                         String[] docs = {
@@ -266,6 +276,13 @@ public final class ServerAuth {
                             String json = firestoreGet(doc, token);
                             if (json == null) continue;
                             anyOk = true;
+                            // Judge expiry by trusted server
+                            // time when the response carried
+                            // it, so a clock set back cannot
+                            // resurrect an expired grant.
+                            long now = lastServerNowMs > 0
+                                    ? lastServerNowMs
+                                    : System.currentTimeMillis();
                             best = ProLogic.bestGrant(best,
                                     ProLogic.parseServerGrant(
                                             json, now));
@@ -299,6 +316,11 @@ public final class ServerAuth {
             c.setRequestProperty("Authorization",
                     "Bearer " + token);
             int code = c.getResponseCode();
+            long serverDate = c.getHeaderFieldDate("Date", 0L);
+            if (serverDate > 0) {
+                lastServerNowMs = Math.max(lastServerNowMs,
+                        serverDate);
+            }
             if (code == 404) return "{}";
             if (code != 200) return null;
             BufferedReader r = new BufferedReader(

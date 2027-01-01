@@ -285,6 +285,181 @@ public final class ProLogic {
         return Math.max(a, b);
     }
 
+    // ---- Clock-tamper guard for time-based PRO ----
+    // Root cause fixed here: Watch-Ads 24h and cached
+    // Server PRO compared their expiry directly with the
+    // phone wall clock, so setting the clock back before
+    // expiry kept PRO alive indefinitely. The guard keeps
+    // a high-water mark (highest effective time ever
+    // observed, HMAC-tagged in Security) plus a monotonic
+    // anchor (elapsed-realtime + boot count at the mark):
+    // effective now never goes below the mark, and within
+    // the same boot it keeps advancing with real elapsed
+    // time even while the wall clock is set back or the
+    // app is closed. Paid subscription PRO has no local
+    // expiry and is deliberately not gated by this guard.
+
+    /** Stored guard record present and HMAC-valid. */
+    public static final int CLOCK_GUARD_OK = 0;
+    /** No guard record at all: first run / pre-guard
+     *  upgrade migration (seed from wall clock once). */
+    public static final int CLOCK_GUARD_MISSING = 1;
+    /** Guard record present but malformed or HMAC-invalid,
+     *  or deleted while a guard-required (v2) grant
+     *  exists: time-based PRO fails closed. */
+    public static final int CLOCK_GUARD_TAMPERED = 2;
+
+    /** How far the mark may sit ahead of trusted server
+     *  time before a server re-check repairs it down. */
+    public static final long CLOCK_SKEW_MS = 5L * 60 * 1000;
+
+    /** Stored numeric pref value, or null when the stored
+     *  type is malformed (String/Float/Boolean/Set/...).
+     *  SharedPreferences getLong would throw on those. */
+    public static Long clockStoredMs(Object value) {
+        if (value instanceof Long) return (Long) value;
+        if (value instanceof Integer) {
+            return Long.valueOf(((Integer) value).longValue());
+        }
+        return null;
+    }
+
+    /**
+     * Classify the stored guard record from raw pref
+     * objects. anyPresent=false (no guard key stored at
+     * all) is MISSING; a partial record, a malformed
+     * value, a non-positive mark or a bad HMAC is
+     * TAMPERED.
+     */
+    public static int clockGuardState(boolean anyPresent,
+                                      Object highWater,
+                                      Object elapsedAtMark,
+                                      Object bootCount,
+                                      Object tag) {
+        if (!anyPresent) return CLOCK_GUARD_MISSING;
+        Long hwm = clockStoredMs(highWater);
+        Long elapsed = clockStoredMs(elapsedAtMark);
+        Long boot = clockStoredMs(bootCount);
+        if (hwm == null || elapsed == null || boot == null
+                || !(tag instanceof String)) {
+            return CLOCK_GUARD_TAMPERED;
+        }
+        return Security.clockValid(hwm.longValue(),
+                elapsed.longValue(), boot.longValue(),
+                (String) tag)
+                ? CLOCK_GUARD_OK : CLOCK_GUARD_TAMPERED;
+    }
+
+    /**
+     * Effective now for PRO expiry: -1 when the guard is
+     * tampered (fail closed), wall clock when missing
+     * (migration seed moment), otherwise the latest of
+     * wall clock, high-water mark, and mark + real
+     * elapsed time since the mark within the same boot.
+     * A different/unknown boot cannot extrapolate (time
+     * powered off is unknowable locally), so the mark
+     * itself is the floor there.
+     */
+    public static long effectiveNowMs(long wallNowMs,
+                                      long highWaterMs,
+                                      long elapsedAtMarkMs,
+                                      long bootAtMark,
+                                      long elapsedNowMs,
+                                      long bootNow,
+                                      int guardState) {
+        if (guardState == CLOCK_GUARD_TAMPERED) return -1L;
+        if (guardState == CLOCK_GUARD_MISSING) return wallNowMs;
+        long eff = Math.max(wallNowMs, highWaterMs);
+        if (bootAtMark >= 0 && bootNow == bootAtMark
+                && elapsedNowMs >= elapsedAtMarkMs) {
+            long diff = elapsedNowMs - elapsedAtMarkMs;
+            long cap = Long.MAX_VALUE / 2;
+            long advanced = diff >= cap - highWaterMs
+                    ? cap : highWaterMs + diff;
+            eff = Math.max(eff, advanced);
+        }
+        return eff;
+    }
+
+    /** Time-based grant active under the guard. */
+    public static boolean timeGrantActive(long untilMs,
+                                          long wallNowMs,
+                                          long highWaterMs,
+                                          long elapsedAtMarkMs,
+                                          long bootAtMark,
+                                          long elapsedNowMs,
+                                          long bootNow,
+                                          int guardState) {
+        long eff = effectiveNowMs(wallNowMs, highWaterMs,
+                elapsedAtMarkMs, bootAtMark, elapsedNowMs,
+                bootNow, guardState);
+        return eff >= 0 && untilMs > eff;
+    }
+
+    /**
+     * Base instant a newly earned Watch-Ads 24h stacks
+     * from. Normal: latest of effective now and the
+     * current expiry (stacking kept). Tampered guard:
+     * wall clock with NO stacking, and the caller resets
+     * the guard + clears the cached Server grant, so the
+     * only thing earned is 24h of real elapsed time from
+     * the re-earn moment.
+     */
+    public static long watchGrantBaseMs(long effectiveNowMs,
+                                        long currentUntilMs,
+                                        long wallNowMs,
+                                        int guardState) {
+        if (guardState == CLOCK_GUARD_TAMPERED
+                || effectiveNowMs < 0) {
+            return wallNowMs;
+        }
+        return Math.max(effectiveNowMs, currentUntilMs);
+    }
+
+    /**
+     * Guard mark after a trusted server-time re-check
+     * (Firestore Date header), or -1 when no trusted time
+     * is available. Tampered/missing guard is re-seeded
+     * to server time; a mark far ahead of server time
+     * (clock was set forward) is repaired down to server
+     * time; otherwise the mark only ever advances.
+     */
+    public static long clockRepairMs(long serverNowMs,
+                                     int guardState,
+                                     long highWaterMs,
+                                     long effectiveNowMs) {
+        if (serverNowMs <= 0) return -1L;
+        if (guardState != CLOCK_GUARD_OK) return serverNowMs;
+        if (highWaterMs > serverNowMs + CLOCK_SKEW_MS
+                || effectiveNowMs > serverNowMs + CLOCK_SKEW_MS) {
+            return serverNowMs;
+        }
+        // Never move effective time backwards within skew:
+        // keep the extrapolated mark (capped at skew).
+        return Math.max(Math.max(highWaterMs, serverNowMs),
+                Math.min(effectiveNowMs,
+                        serverNowMs + CLOCK_SKEW_MS));
+    }
+
+    /**
+     * A repair that moves time backwards (tampered guard,
+     * or mark far ahead of server time) must clear the
+     * Watch-Ads grant: its expiry may have been stamped
+     * from a forward-set clock, and only the Server grant
+     * is re-verified by the re-check itself.
+     */
+    public static boolean clockRepairClearsWatch(
+            long serverNowMs, int guardState,
+            long highWaterMs, long effectiveNowMs) {
+        if (serverNowMs <= 0) return false;
+        if (guardState == CLOCK_GUARD_TAMPERED) return true;
+        // Mark or extrapolated effective time far ahead of
+        // trusted server time: a Watch expiry may have
+        // been stamped from a forward-set clock.
+        return highWaterMs > serverNowMs + CLOCK_SKEW_MS
+                || effectiveNowMs > serverNowMs + CLOCK_SKEW_MS;
+    }
+
     // ---- v1.24: Firebase email verification ----
     // Register sends a verification email. The app itself is
     // NEVER locked for an unverified user (local use, paid

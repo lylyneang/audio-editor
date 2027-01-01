@@ -34,6 +34,7 @@ import android.os.Debug;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.provider.OpenableColumns;
@@ -344,17 +345,253 @@ public class MainActivity extends Activity {
         return prefs().getString("acct_email", "");
     }
 
+    // ---- Clock-tamper guard (time-based PRO) ----
+    // High-water mark record in prefs: pro_clock_hwm_ms +
+    // pro_clock_elapsed_ms + pro_clock_boot + pro_clock_hmac
+    // (see ProLogic/Security). Effective now never goes
+    // below the mark and advances with monotonic elapsed
+    // time within the same boot, so setting the phone
+    // clock back cannot extend Watch-Ads/Server PRO.
+    // Tampered/deleted guard fails closed for time-based
+    // PRO only; paid subscription PRO and offline login
+    // are unaffected. The guard record is never removed
+    // by logout/account reset.
+    private long clockAnchorEffMs = -1L;
+    private long clockAnchorElapsedMs;
+    private static final long CLOCK_PERSIST_GAP_MS = 30000L;
+
+    private long bootCount() {
+        try {
+            return Settings.Global.getInt(getContentResolver(),
+                    Settings.Global.BOOT_COUNT, -1);
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    private Map<String, ?> allPrefs() {
+        try {
+            Map<String, ?> all = prefs().getAll();
+            return all == null
+                    ? Collections.<String, Object>emptyMap()
+                    : all;
+        } catch (Exception e) {
+            return Collections.<String, Object>emptyMap();
+        }
+    }
+
+    private int clockGuardState(Map<String, ?> all) {
+        boolean any = all.containsKey("pro_clock_hwm_ms")
+                || all.containsKey("pro_clock_elapsed_ms")
+                || all.containsKey("pro_clock_boot")
+                || all.containsKey("pro_clock_hmac");
+        return ProLogic.clockGuardState(any,
+                all.get("pro_clock_hwm_ms"),
+                all.get("pro_clock_elapsed_ms"),
+                all.get("pro_clock_boot"),
+                all.get("pro_clock_hmac"));
+    }
+
+    /** A v2 (guard-required) time grant is stored. */
+    private boolean hasGuardRequiredGrant(Map<String, ?> all) {
+        Long pu = ProLogic.clockStoredMs(all.get("pro_until_ms"));
+        Object ph = all.get("pro_hmac");
+        if (pu != null && ph instanceof String
+                && Security.proValidV2(pu.longValue(),
+                        accountEmail(), (String) ph)) {
+            return true;
+        }
+        Object em = all.get("server_pro_email");
+        Long su = ProLogic.clockStoredMs(
+                all.get("server_pro_until_ms"));
+        Object sh = all.get("server_pro_hmac");
+        return em instanceof String && su != null
+                && sh instanceof String
+                && ((String) em).equalsIgnoreCase(accountEmail())
+                && Security.serverProValidV2(su.longValue(),
+                        (String) em, (String) sh);
+    }
+
+    private void writeClockGuard(SharedPreferences.Editor ed,
+                                 long markMs,
+                                 boolean resetAnchor) {
+        long elapsed = SystemClock.elapsedRealtime();
+        long boot = bootCount();
+        ed.putLong("pro_clock_hwm_ms", markMs)
+                .putLong("pro_clock_elapsed_ms", elapsed)
+                .putLong("pro_clock_boot", boot)
+                .putString("pro_clock_hmac",
+                        Security.clockTag(markMs, elapsed, boot));
+        if (resetAnchor || clockAnchorEffMs < markMs) {
+            clockAnchorEffMs = markMs;
+            clockAnchorElapsedMs = elapsed;
+        }
+    }
+
+    /**
+     * Effective now for PRO expiry, or -1 when the guard
+     * is tampered (time-based PRO fails closed). Seeds
+     * the guard on first run / pre-guard upgrade (unless
+     * a guard-required grant exists, which means the
+     * guard was deleted: fail closed, never re-seed from
+     * an untrusted wall clock). Persists mark advances
+     * throttled; the stored monotonic anchor keeps the
+     * extrapolation exact between persists.
+     */
+    private long effectiveNowMs() {
+        Map<String, ?> all = allPrefs();
+        int state = clockGuardState(all);
+        if (state == ProLogic.CLOCK_GUARD_MISSING
+                && hasGuardRequiredGrant(all)) {
+            state = ProLogic.CLOCK_GUARD_TAMPERED;
+        }
+        if (state == ProLogic.CLOCK_GUARD_TAMPERED) {
+            clockAnchorEffMs = -1L;
+            return -1L;
+        }
+        long wall = System.currentTimeMillis();
+        long elapsed = SystemClock.elapsedRealtime();
+        long hwm = 0L, elapsedAt = 0L, bootAt = -1L;
+        if (state == ProLogic.CLOCK_GUARD_OK) {
+            hwm = ProLogic.clockStoredMs(
+                    all.get("pro_clock_hwm_ms")).longValue();
+            elapsedAt = ProLogic.clockStoredMs(
+                    all.get("pro_clock_elapsed_ms")).longValue();
+            bootAt = ProLogic.clockStoredMs(
+                    all.get("pro_clock_boot")).longValue();
+        }
+        long eff = ProLogic.effectiveNowMs(wall, hwm,
+                elapsedAt, bootAt, elapsed, bootCount(), state);
+        // In-process monotonic anchor: covers clock-back
+        // while running even if boot count is unavailable.
+        if (clockAnchorEffMs >= 0
+                && elapsed >= clockAnchorElapsedMs) {
+            eff = Math.max(eff, clockAnchorEffMs
+                    + (elapsed - clockAnchorElapsedMs));
+        }
+        if (clockAnchorEffMs < 0 || eff < clockAnchorEffMs) {
+            clockAnchorEffMs = eff;
+            clockAnchorElapsedMs = elapsed;
+        }
+        if (state == ProLogic.CLOCK_GUARD_MISSING
+                || eff - hwm >= CLOCK_PERSIST_GAP_MS) {
+            SharedPreferences.Editor ed = prefs().edit();
+            writeClockGuard(ed, eff, false);
+            ed.apply();
+        }
+        return eff;
+    }
+
+    /** Force-persist the current mark (onPause). */
+    private void persistClockGuard() {
+        try {
+            long eff = effectiveNowMs();
+            if (eff < 0) return;
+            Long hwm = ProLogic.clockStoredMs(
+                    allPrefs().get("pro_clock_hwm_ms"));
+            if (hwm == null || eff > hwm.longValue()) {
+                SharedPreferences.Editor ed = prefs().edit();
+                writeClockGuard(ed, eff, false);
+                ed.apply();
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /**
+     * Repair/advance the guard from trusted server time
+     * after a Server PRO re-check. A backwards repair
+     * clears the Watch-Ads grant (see ProLogic); the
+     * Server grant itself is re-verified by the check.
+     */
+    private void applyClockRepair(long serverNowMs) {
+        if (serverNowMs <= 0) return;
+        long effBefore = effectiveNowMs();
+        Map<String, ?> all = allPrefs();
+        int state = clockGuardState(all);
+        if (effBefore < 0) {
+            state = ProLogic.CLOCK_GUARD_TAMPERED;
+        }
+        long hwm = state == ProLogic.CLOCK_GUARD_OK
+                ? ProLogic.clockStoredMs(
+                        all.get("pro_clock_hwm_ms")).longValue()
+                : 0L;
+        long repair = ProLogic.clockRepairMs(serverNowMs,
+                state, hwm, effBefore);
+        if (repair < 0) return;
+        boolean clears = ProLogic.clockRepairClearsWatch(
+                serverNowMs, state, hwm, effBefore);
+        SharedPreferences.Editor ed = prefs().edit();
+        writeClockGuard(ed, repair, clears);
+        if (clears) {
+            ed.remove("pro_until_ms").remove("pro_hmac");
+        }
+        ed.apply();
+    }
+
+    /**
+     * One-time clock-guard migration: seed the guard and
+     * re-stamp legacy-domain time grants to the
+     * guard-required v2 domains, so existing honest PRO
+     * (Watch-Ads or Server, online or offline) keeps
+     * working. Tampered guard: fail closed, no re-stamp.
+     */
+    private void migrateClockGuard() {
+        try {
+            if (effectiveNowMs() < 0) return;
+            Map<String, ?> all = allPrefs();
+            SharedPreferences.Editor ed = null;
+            Long pu = ProLogic.clockStoredMs(
+                    all.get("pro_until_ms"));
+            Object ph = all.get("pro_hmac");
+            if (pu != null && ph instanceof String
+                    && !Security.proValidV2(pu.longValue(),
+                            accountEmail(), (String) ph)
+                    && Security.proValid(pu.longValue(),
+                            accountEmail(), (String) ph)) {
+                ed = prefs().edit().putString("pro_hmac",
+                        Security.proTagV2(pu.longValue(),
+                                accountEmail()));
+            }
+            Object em = all.get("server_pro_email");
+            Long su = ProLogic.clockStoredMs(
+                    all.get("server_pro_until_ms"));
+            Object sh = all.get("server_pro_hmac");
+            if (em instanceof String && su != null
+                    && sh instanceof String
+                    && ((String) em).equalsIgnoreCase(
+                            accountEmail())
+                    && !Security.serverProValidV2(su.longValue(),
+                            (String) em, (String) sh)
+                    && (Security.serverProValid(su.longValue(),
+                                (String) em, (String) sh)
+                            || Security.proValid(su.longValue(),
+                                (String) em, (String) sh))) {
+                if (ed == null) ed = prefs().edit();
+                ed.putString("server_pro_hmac",
+                        Security.serverProTagV2(su.longValue(),
+                                (String) em));
+            }
+            if (ed != null) ed.apply();
+        } catch (Throwable ignored) { }
+    }
+
     /**
      * PRO = no ads only, tied to the logged-in account session
      * and a valid HMAC tag: editing prefs cannot grant PRO,
      * and logging out ends PRO until the account logs back in.
+     * Time-based PRO is judged against effective (guarded)
+     * time, never the raw wall clock; subscription PRO has
+     * no local expiry and stays valid even if the clock
+     * guard is tampered.
      */
     private boolean isPro() {
         SharedPreferences pf = prefs();
         boolean sub = Security.proSubValid(accountEmail(),
                 pf.getString("pro_sub_tag", ""));
-        return ProLogic.isPro(isLoggedIn(), sub, validProUntil(),
-                System.currentTimeMillis())
+        long eff = effectiveNowMs();
+        long rewarded = eff >= 0 ? validProUntil() : 0L;
+        return ProLogic.isPro(isLoggedIn(), sub, rewarded,
+                eff >= 0 ? eff : 0L)
                 || (isLoggedIn() && serverProActive());
     }
 
@@ -363,18 +600,36 @@ public class MainActivity extends Activity {
      *  for a verified email; unverified holds the grant
      *  (app, subscription and Watch-Ads PRO unaffected). */
     private boolean serverProActive() {
-        SharedPreferences pf = prefs();
-        String em = pf.getString("server_pro_email", "");
+        Map<String, ?> all = allPrefs();
+        Object emObj = all.get("server_pro_email");
+        Long untilObj = ProLogic.clockStoredMs(
+                all.get("server_pro_until_ms"));
+        Object tagObj = all.get("server_pro_hmac");
+        if (!(emObj instanceof String) || untilObj == null
+                || !(tagObj instanceof String)) {
+            return false;
+        }
+        String em = (String) emObj;
         if (em.isEmpty()
                 || !em.equalsIgnoreCase(accountEmail())) {
             return false;
         }
-        long until = pf.getLong("server_pro_until_ms", 0L);
-        return Security.serverProValid(until, em,
-                pf.getString("server_pro_hmac", ""))
-                && ProLogic.serverGrantApplies(
-                        knownEmailVerified(),
-                        until, System.currentTimeMillis());
+        long until = untilObj.longValue();
+        String tagHex = (String) tagObj;
+        boolean v2 = Security.serverProValidV2(until, em, tagHex);
+        boolean legacy = !v2
+                && (Security.serverProValid(until, em, tagHex)
+                        || Security.proValid(until, em, tagHex));
+        if (!v2 && !legacy) return false;
+        long eff = effectiveNowMs();
+        if (eff < 0) return false; // guard tampered: fail closed
+        if (legacy) {
+            // Migration: re-stamp to guard-required domain.
+            prefs().edit().putString("server_pro_hmac",
+                    Security.serverProTagV2(until, em)).apply();
+        }
+        return ProLogic.serverGrantApplies(
+                knownEmailVerified(), until, eff);
     }
 
     /** Verified as far as we know: live Firebase state when
@@ -592,13 +847,24 @@ public class MainActivity extends Activity {
                         if (untilMs < 0) return; // keep cache
                         cacheEmailVerified(true);
                         boolean was = isPro();
+                        // Trusted server time repairs/advances
+                        // the clock guard; expiry is then
+                        // judged in effective time, so a
+                        // clock set back cannot resurrect an
+                        // expired grant. eff<0 (tampered guard,
+                        // no trusted time): cache the grant
+                        // but it stays inactive until repair.
+                        applyClockRepair(
+                                ServerAuth.lastServerNowMs());
+                        long eff = effectiveNowMs();
                         SharedPreferences.Editor ed = prefs().edit();
-                        if (untilMs > System.currentTimeMillis()) {
+                        if (untilMs > 0
+                                && (eff < 0 || untilMs > eff)) {
                             ed.putString("server_pro_email", em)
                                     .putLong("server_pro_until_ms",
                                             untilMs)
                                     .putString("server_pro_hmac",
-                                            Security.serverProTag(
+                                            Security.serverProTagV2(
                                                     untilMs, em));
                         } else {
                             ed.remove("server_pro_email")
@@ -623,11 +889,30 @@ public class MainActivity extends Activity {
                 prefs().getString("pro_sub_tag", ""));
     }
 
-    /** Valid PRO expiry for display (0 when missing/tampered). */
+    /** Valid Watch-Ads PRO expiry (0 when missing, malformed,
+     *  tag-invalid, or the clock guard is tampered). Legacy
+     *  tags migrate to the guard-required v2 domain. */
     private long validProUntil() {
-        long until = prefs().getLong("pro_until_ms", 0L);
-        return Security.proValid(until, accountEmail(),
-                prefs().getString("pro_hmac", "")) ? until : 0L;
+        Map<String, ?> all = allPrefs();
+        Long untilObj = ProLogic.clockStoredMs(
+                all.get("pro_until_ms"));
+        Object tagObj = all.get("pro_hmac");
+        if (untilObj == null || !(tagObj instanceof String)) {
+            return 0L;
+        }
+        long until = untilObj.longValue();
+        String tagHex = (String) tagObj;
+        if (Security.proValidV2(until, accountEmail(), tagHex)) {
+            return effectiveNowMs() >= 0 ? until : 0L;
+        }
+        if (Security.proValid(until, accountEmail(), tagHex)) {
+            if (effectiveNowMs() < 0) return 0L;
+            prefs().edit().putString("pro_hmac",
+                    Security.proTagV2(until, accountEmail()))
+                    .apply();
+            return until;
+        }
+        return 0L;
     }
 
     private boolean accountIntegrityOk() {
@@ -885,19 +1170,29 @@ public class MainActivity extends Activity {
      * server slot (or the reverse) never validates.
      */
     private void migrateServerProTag() {
-        SharedPreferences pf = prefs();
-        String em = pf.getString("server_pro_email", "");
-        long until = pf.getLong("server_pro_until_ms", 0L);
-        String tagHex = pf.getString("server_pro_hmac", "");
-        if (em.isEmpty() || until <= System.currentTimeMillis()
-                || !em.equalsIgnoreCase(accountEmail())
-                || !knownEmailVerified()
-                || Security.serverProValid(until, em, tagHex)) {
+        Map<String, ?> all = allPrefs();
+        Object emObj = all.get("server_pro_email");
+        Long untilObj = ProLogic.clockStoredMs(
+                all.get("server_pro_until_ms"));
+        Object tagObj = all.get("server_pro_hmac");
+        if (!(emObj instanceof String) || untilObj == null
+                || !(tagObj instanceof String)) {
             return;
         }
-        if (Security.proValid(until, em, tagHex)) {
-            pf.edit().putString("server_pro_hmac",
-                    Security.serverProTag(until, em)).apply();
+        String em = (String) emObj;
+        long until = untilObj.longValue();
+        String tagHex = (String) tagObj;
+        long eff = effectiveNowMs();
+        if (em.isEmpty() || eff < 0 || until <= eff
+                || !em.equalsIgnoreCase(accountEmail())
+                || !knownEmailVerified()
+                || Security.serverProValidV2(until, em, tagHex)) {
+            return;
+        }
+        if (Security.proValid(until, em, tagHex)
+                || Security.serverProValid(until, em, tagHex)) {
+            prefs().edit().putString("server_pro_hmac",
+                    Security.serverProTagV2(until, em)).apply();
         }
     }
 
@@ -1063,6 +1358,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         launchMs = System.currentTimeMillis();
         migrateSecurity();
+        migrateClockGuard();
         if (prefs().contains("app_language")) {
             Strings.lang = prefs().getInt("app_language", 0);
         } else {
@@ -1383,10 +1679,10 @@ public class MainActivity extends Activity {
     private void scheduleProRefresh() {
         proHandler.removeCallbacks(proRefresh);
         long until = validProUntil();
+        long eff = effectiveNowMs();
         long delay = 60L * 1000;
-        if (until > System.currentTimeMillis()) {
-            delay = Math.min(delay,
-                    until - System.currentTimeMillis() + 1000);
+        if (eff >= 0 && until > eff) {
+            delay = Math.min(delay, until - eff + 1000);
         }
         proHandler.postDelayed(proRefresh, Math.max(delay, 1000));
     }
@@ -1554,6 +1850,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        persistClockGuard();
         if (interstitialShowing) pausedWhileInterstitial = true;
         if (ads != null) ads.bannerPause();
         // Picker / ad / home: pause only. Position and settings
@@ -2061,13 +2358,31 @@ public class MainActivity extends Activity {
         scheduleAdsAndBilling(); // banner returns
     }
 
-    /** Watch Ads reward: PRO (no ads) 24h, HMAC-locked. */
+    /** Watch Ads reward: PRO (no ads) 24h, HMAC-locked,
+     *  stacked from effective (guarded) time so a clock
+     *  set back cannot stretch it. Tampered guard: no
+     *  stacking, guard re-seeded at the re-earn moment
+     *  and the cached Server grant cleared for re-verify;
+     *  the reward is then exactly 24h of real elapsed
+     *  time. */
     private void grantPro24h() {
-        long until = Math.max(System.currentTimeMillis(),
-                validProUntil()) + 24L * 60 * 60 * 1000;
-        prefs().edit().putLong("pro_until_ms", until)
+        long eff = effectiveNowMs();
+        int state = eff >= 0 ? ProLogic.CLOCK_GUARD_OK
+                : ProLogic.CLOCK_GUARD_TAMPERED;
+        long base = ProLogic.watchGrantBaseMs(eff,
+                eff >= 0 ? validProUntil() : 0L,
+                System.currentTimeMillis(), state);
+        long until = base + 24L * 60 * 60 * 1000;
+        SharedPreferences.Editor ed = prefs().edit();
+        writeClockGuard(ed, eff >= 0 ? eff : base, eff < 0);
+        if (eff < 0) {
+            ed.remove("server_pro_email")
+                    .remove("server_pro_until_ms")
+                    .remove("server_pro_hmac");
+        }
+        ed.putLong("pro_until_ms", until)
                 .putString("pro_hmac",
-                        Security.proTag(until, accountEmail()))
+                        Security.proTagV2(until, accountEmail()))
                 .apply();
         updateProBadge();
         scheduleProRefresh();
@@ -5289,6 +5604,7 @@ public class MainActivity extends Activity {
 
         // --- Watch Ads: 3 rewarded ads -> PRO 24h ---
         long proUntil = validProUntil();
+        long proEffNow = effectiveNowMs();
         boolean proActive = isPro();
         LinearLayout adsCard = gradientCard(
                 new int[]{0xFF123A5E, 0xFF0E5E63, 0xFF123A5E}, 0xFF35C4FF);
@@ -5306,7 +5622,7 @@ public class MainActivity extends Activity {
         adsCard.addView(adsHead);
         LinearLayout adsBadges = hRow();
         adsBadges.addView(pillBadge(T("រង្វាន់៖ PRO គ្មាន Ads ២៤ ម៉ោង"), GOLD, 0xFF3A2A00));
-        if (proUntil > System.currentTimeMillis()) {
+        if (proEffNow >= 0 && proUntil > proEffNow) {
             String when = new SimpleDateFormat("dd/MM/yyyy HH:mm",
                     Strings.locale(Strings.lang))
                     .format(new Date(proUntil));
@@ -5348,7 +5664,7 @@ public class MainActivity extends Activity {
         if (proActive) {
             plan.addView(mutedLabel(T("មុខងារកែសម្លេងទាំងអស់ ប្រើបានឥតគិតថ្លៃ")));
             plan.addView(mutedLabel(T("គ្មាន Ads ទេ")));
-            if (proUntil > System.currentTimeMillis()) {
+            if (proEffNow >= 0 && proUntil > proEffNow) {
                 String when = new SimpleDateFormat("dd/MM/yyyy HH:mm",
                     Strings.locale(Strings.lang))
                         .format(new Date(proUntil));

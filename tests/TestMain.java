@@ -1851,6 +1851,231 @@ public class TestMain {
                     && !ProLogic.isPro(false, false, grant, nowO));
         }
 
+        // ---- Clock-tamper guard: high-water mark + HMAC ----
+        {
+            long t0 = 1700000000000L;
+            long hr = 3600000L;
+            long until24 = t0 + 24 * hr;
+            long el0 = 100000L; // elapsed-realtime at mark
+            long boot = 7L;
+            String gtag = Security.clockTag(t0, el0, boot);
+            int ok = ProLogic.CLOCK_GUARD_OK;
+            int missing = ProLogic.CLOCK_GUARD_MISSING;
+            int tampered = ProLogic.CLOCK_GUARD_TAMPERED;
+            // Normal expiry: active inside 24h, dead at/after.
+            check("clock normal active before expiry",
+                    ProLogic.timeGrantActive(until24, t0 + 23 * hr,
+                            t0, el0, boot, el0 + 23 * hr, boot, ok));
+            check("clock normal expired at expiry",
+                    !ProLogic.timeGrantActive(until24, t0 + 24 * hr,
+                            t0, el0, boot, el0 + 24 * hr, boot, ok)
+                    && ProLogic.effectiveNowMs(t0 + 24 * hr, t0,
+                            el0, boot, el0 + 24 * hr, boot, ok)
+                            == until24);
+            // Clock moved back: effective time follows real
+            // elapsed time, not the wall clock.
+            check("clock back does not extend PRO",
+                    !ProLogic.timeGrantActive(until24,
+                            t0 - 7 * 24 * hr, t0, el0, boot,
+                            el0 + 25 * hr, boot, ok)
+                    && ProLogic.effectiveNowMs(t0 - 7 * 24 * hr,
+                            t0, el0, boot, el0 + 25 * hr, boot, ok)
+                            == t0 + 25 * hr);
+            check("clock back inside real 24h still active",
+                    ProLogic.timeGrantActive(until24,
+                            t0 - 7 * 24 * hr, t0, el0, boot,
+                            el0 + hr, boot, ok)
+                    && ProLogic.effectiveNowMs(t0 - 7 * 24 * hr,
+                            t0, el0, boot, el0 + hr, boot, ok)
+                            == t0 + hr);
+            // App closed, same boot, clock set back before
+            // reopening: monotonic anchor still extrapolates.
+            check("clock back after app closed same boot",
+                    ProLogic.effectiveNowMs(t0 - 24 * hr, t0,
+                            el0, boot, el0 + 30 * hr, boot, ok)
+                            == t0 + 30 * hr);
+            // Clock forward, then back: mark stays forward.
+            check("clock forward expires, back cannot regain",
+                    !ProLogic.timeGrantActive(until24, t0 + 48 * hr,
+                            t0, el0, boot, el0 + hr, boot, ok)
+                    && !ProLogic.timeGrantActive(until24, t0,
+                            t0 + 48 * hr, el0 + hr, boot,
+                            el0 + 2 * hr, boot, ok)
+                    && ProLogic.effectiveNowMs(t0, t0 + 48 * hr,
+                            el0 + hr, boot, el0 + 2 * hr, boot, ok)
+                            >= t0 + 48 * hr);
+            // Reboot / unknown boot: no extrapolation, but
+            // the mark is still the floor (never wall-back).
+            check("clock reboot floor is mark",
+                    ProLogic.effectiveNowMs(t0 - 7 * 24 * hr, t0,
+                            el0, boot, 5000L, boot + 1, ok) == t0);
+            check("clock unknown boot no extrapolation",
+                    ProLogic.effectiveNowMs(t0 - hr, t0, el0, -1L,
+                            el0 + 30 * hr, -1L, ok) == t0);
+            // Guard record classification.
+            check("clock guard ok record",
+                    ProLogic.clockGuardState(true, Long.valueOf(t0),
+                            Long.valueOf(el0), Long.valueOf(boot),
+                            gtag) == ok);
+            check("clock guard missing first run",
+                    ProLogic.clockGuardState(false, null, null,
+                            null, null) == missing
+                    && ProLogic.effectiveNowMs(t0, 0, 0, -1, 0,
+                            -1, missing) == t0
+                    && ProLogic.timeGrantActive(until24, t0, 0, 0,
+                            -1, 0, -1, missing));
+            check("clock guard lowered mark tampered",
+                    ProLogic.clockGuardState(true,
+                            Long.valueOf(t0 - 7 * 24 * hr),
+                            Long.valueOf(el0), Long.valueOf(boot),
+                            gtag) == tampered);
+            check("clock guard edited elapsed/boot tampered",
+                    ProLogic.clockGuardState(true, Long.valueOf(t0),
+                            Long.valueOf(0), Long.valueOf(boot),
+                            gtag) == tampered
+                    && ProLogic.clockGuardState(true,
+                            Long.valueOf(t0), Long.valueOf(el0),
+                            Long.valueOf(boot + 1), gtag) == tampered);
+            check("clock guard bad hmac tampered",
+                    ProLogic.clockGuardState(true, Long.valueOf(t0),
+                            Long.valueOf(el0), Long.valueOf(boot),
+                            "deadbeef") == tampered
+                    && ProLogic.clockGuardState(true,
+                            Long.valueOf(t0), Long.valueOf(el0),
+                            Long.valueOf(boot), "") == tampered);
+            check("clock guard partial record tampered",
+                    ProLogic.clockGuardState(true, Long.valueOf(t0),
+                            null, null, null) == tampered
+                    && ProLogic.clockGuardState(true, null, null,
+                            null, gtag) == tampered);
+            check("clock guard malformed types tampered",
+                    ProLogic.clockGuardState(true, String.valueOf(t0),
+                            Long.valueOf(el0), Long.valueOf(boot),
+                            gtag) == tampered
+                    && ProLogic.clockGuardState(true,
+                            Float.valueOf(1.7e12f),
+                            Long.valueOf(el0), Long.valueOf(boot),
+                            gtag) == tampered
+                    && ProLogic.clockGuardState(true,
+                            Boolean.TRUE, Long.valueOf(el0),
+                            Long.valueOf(boot), gtag) == tampered
+                    && ProLogic.clockGuardState(true,
+                            Long.valueOf(t0), Long.valueOf(el0),
+                            Long.valueOf(boot),
+                            Integer.valueOf(42)) == tampered);
+            check("clock guard nonpositive mark tampered",
+                    ProLogic.clockGuardState(true, Long.valueOf(0),
+                            Long.valueOf(el0), Long.valueOf(boot),
+                            Security.clockTag(0, el0, boot))
+                            == tampered
+                    && ProLogic.clockGuardState(true,
+                            Long.valueOf(-5), Long.valueOf(el0),
+                            Long.valueOf(boot),
+                            Security.clockTag(-5, el0, boot))
+                            == tampered);
+            // Tampered guard fails closed for time PRO, even
+            // permanent server grant; paid sub unaffected.
+            check("clock tampered fails closed",
+                    ProLogic.effectiveNowMs(t0, t0, el0, boot,
+                            el0, boot, tampered) == -1L
+                    && !ProLogic.timeGrantActive(until24, t0, t0,
+                            el0, boot, el0, boot, tampered)
+                    && !ProLogic.timeGrantActive(
+                            ProLogic.SERVER_PRO_PERMANENT, t0, t0,
+                            el0, boot, el0, boot, tampered));
+            check("clock permanent server grant ok guard",
+                    ProLogic.timeGrantActive(
+                            ProLogic.SERVER_PRO_PERMANENT,
+                            t0 - 24 * hr, t0, el0, boot,
+                            el0 + 100 * hr, boot, ok));
+            check("clock paid sub not clock gated",
+                    ProLogic.isPro(true, true, 0, Long.MAX_VALUE));
+            // v2 guard-required tags, domain separated.
+            check("clock v2 pro tag domain separated",
+                    Security.proValidV2(until24, "lyly@example.com",
+                            Security.proTagV2(until24,
+                                    "lyly@example.com"))
+                    && !Security.proValidV2(until24,
+                            "lyly@example.com",
+                            Security.proTag(until24,
+                                    "lyly@example.com"))
+                    && !Security.proValid(until24,
+                            "lyly@example.com",
+                            Security.proTagV2(until24,
+                                    "lyly@example.com"))
+                    && !Security.serverProValidV2(until24,
+                            "lyly@example.com",
+                            Security.proTagV2(until24,
+                                    "lyly@example.com")));
+            check("clock v2 server tag domain separated",
+                    Security.serverProValidV2(until24,
+                            "lyly@example.com",
+                            Security.serverProTagV2(until24,
+                                    "lyly@example.com"))
+                    && !Security.serverProValidV2(until24,
+                            "lyly@example.com",
+                            Security.serverProTag(until24,
+                                    "lyly@example.com"))
+                    && !Security.serverProValidV2(until24,
+                            "other@example.com",
+                            Security.serverProTagV2(until24,
+                                    "lyly@example.com")));
+            // Watch grant stacking / tamper re-earn base.
+            check("clock watch grant stacks from effective",
+                    ProLogic.watchGrantBaseMs(t0 + hr, until24,
+                            t0 - 24 * hr, ok) == until24
+                    && ProLogic.watchGrantBaseMs(t0 + 30 * hr,
+                            until24, t0 - 24 * hr, ok)
+                            == t0 + 30 * hr);
+            check("clock watch grant tampered no stacking",
+                    ProLogic.watchGrantBaseMs(-1L, until24,
+                            t0 - 24 * hr, tampered)
+                            == t0 - 24 * hr);
+            // Server-time repair decisions.
+            check("clock repair tampered reseeds + clears watch",
+                    ProLogic.clockRepairMs(t0 + 30 * hr, tampered,
+                            0, -1L) == t0 + 30 * hr
+                    && ProLogic.clockRepairClearsWatch(
+                            t0 + 30 * hr, tampered, 0, -1L));
+            check("clock repair forward mark down + clears",
+                    ProLogic.clockRepairMs(t0 + hr, ok,
+                            t0 + 48 * hr, t0 + 48 * hr) == t0 + hr
+                    && ProLogic.clockRepairClearsWatch(t0 + hr,
+                            ok, t0 + 48 * hr, t0 + 48 * hr));
+            check("clock repair extrapolated ahead clears",
+                    ProLogic.clockRepairMs(t0 + 5 * hr, ok, t0,
+                            t0 + 10 * hr) == t0 + 5 * hr
+                    && ProLogic.clockRepairClearsWatch(
+                            t0 + 5 * hr, ok, t0, t0 + 10 * hr));
+            check("clock repair normal only advances",
+                    ProLogic.clockRepairMs(t0 + hr, ok, t0, t0)
+                            == t0 + hr
+                    && ProLogic.clockRepairMs(t0, ok, t0 + hr,
+                            t0 + hr) == t0 + hr
+                    && !ProLogic.clockRepairClearsWatch(t0 + hr,
+                            ok, t0, t0));
+            check("clock repair missing migration no clear",
+                    ProLogic.clockRepairMs(t0, missing, 0, t0)
+                            == t0
+                    && !ProLogic.clockRepairClearsWatch(t0,
+                            missing, 0, t0));
+            check("clock repair no server time no change",
+                    ProLogic.clockRepairMs(0, tampered, 0, -1L)
+                            == -1L
+                    && !ProLogic.clockRepairClearsWatch(0,
+                            tampered, 0, -1L));
+            // Stored-value parsing helper.
+            check("clock stored ms parsing",
+                    ProLogic.clockStoredMs(Long.valueOf(t0))
+                            .longValue() == t0
+                    && ProLogic.clockStoredMs(Integer.valueOf(7))
+                            .longValue() == 7L
+                    && ProLogic.clockStoredMs("7") == null
+                    && ProLogic.clockStoredMs(null) == null
+                    && ProLogic.clockStoredMs(Double.valueOf(7.5))
+                            == null);
+        }
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

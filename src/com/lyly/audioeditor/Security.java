@@ -202,6 +202,62 @@ public final class Security {
                 untilMs + "|" + norm(email), tagHex);
     }
 
+    /**
+     * Guard-required PRO tags (clock-tamper fix): grants
+     * stamped with the v2 domains are only honoured while
+     * the HMAC-protected clock high-water mark below is
+     * present and valid, so deleting the guard record to
+     * reset time fails closed. Legacy-domain tags are
+     * accepted once for migration and re-stamped to v2.
+     */
+    public static String proTagV2(long untilMs, String email) {
+        return tag("pro_until_v2", untilMs + "|" + norm(email));
+    }
+
+    public static boolean proValidV2(long untilMs, String email,
+                                     String tagHex) {
+        return untilMs > 0 && verifyTag("pro_until_v2",
+                untilMs + "|" + norm(email), tagHex);
+    }
+
+    public static String serverProTagV2(long untilMs,
+                                        String email) {
+        return tag("server_pro_until_v2",
+                untilMs + "|" + norm(email));
+    }
+
+    public static boolean serverProValidV2(long untilMs,
+                                           String email,
+                                           String tagHex) {
+        return untilMs > 0 && verifyTag("server_pro_until_v2",
+                untilMs + "|" + norm(email), tagHex);
+    }
+
+    // ---- Clock high-water mark integrity ----
+    // Stored record: highest effective time ever observed
+    // (epoch ms) + the monotonic elapsed-realtime and boot
+    // count at that moment, HMAC-tagged as one record so
+    // editing any field (e.g. lowering the mark after
+    // setting the phone clock back) is detected.
+
+    public static String clockTag(long highWaterMs,
+                                  long elapsedAtMarkMs,
+                                  long bootCount) {
+        return tag("pro_clock_hwm_v1", highWaterMs + "|"
+                + elapsedAtMarkMs + "|" + bootCount);
+    }
+
+    public static boolean clockValid(long highWaterMs,
+                                     long elapsedAtMarkMs,
+                                     long bootCount,
+                                     String tagHex) {
+        return highWaterMs > 0 && elapsedAtMarkMs >= 0
+                && bootCount >= -1
+                && verifyTag("pro_clock_hwm_v1", highWaterMs
+                        + "|" + elapsedAtMarkMs + "|" + bootCount,
+                        tagHex);
+    }
+
     // ---- PRO subscription (Play Billing pro_monthly) ----
     public static String proSubTag(String email) {
         return tag("pro_sub", "pro_monthly|" + norm(email));
