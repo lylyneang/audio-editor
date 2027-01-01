@@ -5,12 +5,9 @@ package com.lyly.audioeditor;
  *
  * v1.18 phone-test build uses Google TEST IDs below (safe to tap,
  * no earnings) because Lyly chose test ads first.
- * RELEASE: restore Lyly's REAL IDs (kept here, also in git history):
- *   App          ca-app-pub-4152645272793712~6059970174
- *   Banner       ca-app-pub-4152645272793712/9113654718
- *   Interstitial ca-app-pub-4152645272793712/6487491379
- *   Rewarded     ca-app-pub-4152645272793712/6842568802
- * and the same App ID in AndroidManifest.xml. With real IDs,
+ * RELEASE: restore the real IDs from AdMob Console (kept out of
+ * this public repo) and the same App ID in AndroidManifest.xml.
+ * With real IDs,
  * NEVER tap your own ads (invalid traffic = AdMob ban).
  */
 public final class AdsConfig {

@@ -724,10 +724,12 @@ public class MainActivity extends Activity {
         SharedPreferences pf = prefs();
         if (pf.getBoolean("sec_migrated_v11", false)) return;
         SharedPreferences.Editor ed = pf.edit();
-        long until = pf.getLong("pro_until_ms", 0L);
-        if (until > System.currentTimeMillis()
-                && pf.getString("pro_hmac", "").isEmpty()) {
-            ed.putString("pro_hmac", Security.proTag(until, accountEmail()));
+        // Security 2027-01-01: untagged PRO is NOT stamped anymore.
+        // The old v1.10 migration trusted a plain pro_until_ms value;
+        // deleting sec_migrated_v11 let anyone forge PRO. Clear it:
+        // real PRO re-grants via Play restore / server check / ads.
+        if (pf.getString("pro_hmac", "").isEmpty()) {
+            ed.remove("pro_until_ms");
         }
         // v1.12 release: local PRO test toggle removed.
         ed.remove("pro_unlocked_test");

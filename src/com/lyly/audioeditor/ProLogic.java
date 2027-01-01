@@ -248,7 +248,13 @@ public final class ProLogic {
                 catch (NumberFormatException ignored) { }
             }
         }
-        if (until <= 0) return SERVER_PRO_PERMANENT;
+        if (until <= 0) {
+            // proUntil present but unparseable/zero is a typo in the
+            // admin grant, NOT permanent. Permanent only when the
+            // field is truly absent.
+            if (json.contains("\"proUntil")) return 0;
+            return SERVER_PRO_PERMANENT;
+        }
         return until > nowMs ? until : 0;
     }
 
