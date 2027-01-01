@@ -2050,8 +2050,9 @@ public class TestMain {
             check("clock repair normal only advances",
                     ProLogic.clockRepairMs(t0 + hr, gOk, t0, t0)
                             == t0 + hr
-                    && ProLogic.clockRepairMs(t0, gOk, t0 + hr,
-                            t0 + hr) == t0 + hr
+                    && ProLogic.clockRepairMs(t0, gOk,
+                            t0 + 60000L, t0 + 60000L)
+                            == t0 + 60000L
                     && !ProLogic.clockRepairClearsWatch(t0 + hr,
                             gOk, t0, t0));
             check("clock repair missing migration no clear",
