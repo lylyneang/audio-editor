@@ -2,7 +2,7 @@
 // so AdMob / Play Billing / UMP SDKs can be dependencies).
 // Package com.lyly.audioeditor must never change.
 plugins {
-    id 'com.android.application' version '8.13.2'
+    id 'com.android.application' version '9.5.3'
 }
 
 android {
